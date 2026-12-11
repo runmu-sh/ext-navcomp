@@ -244,19 +244,26 @@ function burnDuration(L) {
   return L.pass ? L.t1 : L.t1 + L.coast + (a > 0 ? (vp - L.ve) / a : 0);
 }
 var burnFlip = (L) => L.pass ? null : L.t_start + L.t1;
-function burnAxis(L) {
+function burnAxis(L, tau = 0) {
   const bx = L.opos.x - L.tpos0.x - L.toff.x, by = L.opos.y - L.tpos0.y - L.toff.y;
   const n = Math.hypot(bx, by);
-  return n > 0 ? { x: bx / n, y: by / n } : { x: 0, y: 0 };
+  if (!(n > 0)) return { x: 0, y: 0 };
+  const ux = bx / n, uy = by / n;
+  if (!L.spin) return { x: ux, y: uy };
+  const c = Math.cos(L.spin * tau), s = Math.sin(L.spin * tau);
+  return { x: c * ux - s * uy, y: s * ux + c * uy };
 }
 var carried = (L, t) => {
   const k = (t - L.t_start) / AU_M;
   return { pos: { x: L.tpos0.x + L.tvel0.x * k, y: L.tpos0.y + L.tvel0.y * k }, vel: L.tvel0 };
 };
 function burnState(L, t, target) {
-  const { R: R2, Rd, Y, Yd } = burnProfile(L, t - L.t_start);
+  const tau = t - L.t_start;
+  const p = burnProfile(L, tau);
+  const { R: R2, Y } = p;
+  const Rd = p.Rd - L.spin * Y, Yd = p.Yd + L.spin * R2;
   const tg = !L.inertial && L.tbody && target?.(L.tbody, t) || carried(L, t);
-  const u = burnAxis(L);
+  const u = burnAxis(L, tau);
   const k = R2 / AU_M, j = Y / AU_M;
   return {
     pos: { x: tg.pos.x + L.toff.x + u.x * k - u.y * j, y: tg.pos.y + L.toff.y + u.y * k + u.x * j },
@@ -307,6 +314,7 @@ function legOf(v) {
     pass: bool(v.pass),
     inertial: bool(v.inertial),
     toff: vec(v.toff) ?? v0,
+    spin: num(v.spin),
     est: bool(v.est)
   };
 }

@@ -62,7 +62,7 @@ export function legOf(v: unknown): BurnLeg | null {
   return {
     tbody: ref(v.tbody), opos, tpos0, tvel0: vec(v.tvel0) ?? v0, t_start: v.t_start, init_dist: v.init_dist, stop_m: num(v.stop_m),
     t1: num(v.t1), coast: num(v.coast), a: v.a, v0: num(v.v0), vl: num(v.vl), ve: num(v.ve), pass: bool(v.pass), inertial: bool(v.inertial),
-    toff: vec(v.toff) ?? v0, est: bool(v.est),
+    toff: vec(v.toff) ?? v0, spin: num(v.spin), est: bool(v.est),
   };
 }
 const legsOf = (v: unknown) => (Array.isArray(v) ? v.map(legOf).filter((l): l is BurnLeg => !!l) : []);

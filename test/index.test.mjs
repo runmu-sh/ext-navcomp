@@ -175,6 +175,26 @@ test('burn: the ported profile matches $space:_burn_state on live legs (a 0.92 A
   assert.equal(M.legOf(null), null);
 });
 
+test('burn: an orbit change round the body already orbited turns with the orbit (spin), as $space:_burn_state does', () => {
+  const b = BURNS.OrbitHigh;
+  const L = M.legOf(b.leg);
+  assert.equal(L.spin, 0.00125);
+  const at = (id, t) => { const s = b.samples.find((x) => Math.abs(x.t - t) < 1e-3); return s ? { pos: { x: s.tpos[0], y: s.tpos[1] }, vel: { x: s.tvel[0], y: s.tvel[1] } } : null; };
+  for (const s of b.samples) {
+    const st = M.burnState(L, s.t, at);
+    const km = Math.hypot(st.pos.x - s.pos[0], st.pos.y - s.pos[1]) * M.AU_KM;
+    assert.ok(km < 0.01, `at +${(s.t - L.t_start).toFixed(0)}s off by ${km} km`);
+    const dv = Math.hypot(st.vel.x - s.vel[0], st.vel.y - s.vel[1]);
+    assert.ok(dv < 0.01, `velocity at +${(s.t - L.t_start).toFixed(0)}s off by ${dv} m/s`);
+  }
+  // Without the turn the ship would freeze its bearing over Earth: at arrival it is ~79° (≈13,700 km) from where it really is.
+  const end = b.samples.at(-1), still = M.burnState({ ...L, spin: 0 }, end.t, at);
+  assert.ok(Math.hypot(still.pos.x - end.pos[0], still.pos.y - end.pos[1]) * M.AU_KM > 10000, 'a fixed axis is far off');
+  // Legs from an older server have no spin key: a fixed axis.
+  const { spin, ...old } = b.leg; void spin;
+  assert.equal(M.legOf(old).spin, 0);
+});
+
 test('burn: Ship.Nav carries plan.legs and under_way.burn; a burning ship in traffic flies its leg', () => {
   const c = M.catalogOf(SYSTEM);
   const L = BURNS.KMER.leg;

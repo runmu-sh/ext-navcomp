@@ -6,7 +6,10 @@
  *   `coast` s (the flip), brake to rest at the aim point (or carry `ve` through it, on a limb route's first leg; or,
  *   on a pass, keep accelerating and fly through). A sideways offset Y = vl·τ·(1 − τ/tf)² blends out the ship's
  *   own lateral speed. Position = target(t) + toff + u·R + w·Y, u = unit launch offset from the aim point at
- *   ignition (fixed: it never swings), w = u turned +90°. Gravity is not part of it.
+ *   ignition, w = u turned +90°. Gravity is not part of it. u is fixed (it never swings) except on an orbit-to-orbit
+ *   burn round the body the ship already orbits (`nav orbit`, `nav orbit high/low`, `nav <that body>`): there the
+ *   game sets `spin` (rad per real s) and u turns by spin·τ, so the ship keeps going round the body while it climbs
+ *   or drops instead of freezing its bearing (Torchship 2026-12-11). The turning adds spin × offset to the velocity.
  *
  * A leg is what Ship.Nav (`under_way.burn`, `plan.legs[]`) and Space.Traffic (`vessels[].burn`) carry: the
  * #4709:_burn_desc keys. Times are real unix seconds (ftime), lengths m, speeds m per real s, accel m per real s².
@@ -23,6 +26,8 @@ export interface BurnLeg {
   pass: boolean; inertial: boolean;
   /** Fixed AU offset of the aim point from the target (a limb waypoint, nav leave). */
   toff: Vec;
+  /** rad per real s the axis u turns (an orbit change round the body already orbited); 0: a fixed axis. */
+  spin: number;
   /** A plan's later leg: an estimate the game re-solves at the handoff. */
   est: boolean;
 }
@@ -58,11 +63,15 @@ export function burnDuration(L: BurnLeg): number {
 /** The real time of the flip (the end of the acceleration); a pass has none. */
 export const burnFlip = (L: BurnLeg): number | null => (L.pass ? null : L.t_start + L.t1);
 
-/** Unit launch offset u of a leg from its aim point (target frame, fixed at ignition). */
-export function burnAxis(L: BurnLeg): Vec {
+/** Unit launch offset u of a leg from its aim point τ s after ignition ($space:_burn_axis): fixed, or turned by spin·τ. */
+export function burnAxis(L: BurnLeg, tau = 0): Vec {
   const bx = L.opos.x - L.tpos0.x - L.toff.x, by = L.opos.y - L.tpos0.y - L.toff.y;
   const n = Math.hypot(bx, by);
-  return n > 0 ? { x: bx / n, y: by / n } : { x: 0, y: 0 };
+  if (!(n > 0)) return { x: 0, y: 0 };
+  const ux = bx / n, uy = by / n;
+  if (!L.spin) return { x: ux, y: uy };
+  const c = Math.cos(L.spin * tau), s = Math.sin(L.spin * tau);
+  return { x: c * ux - s * uy, y: s * ux + c * uy };
 }
 
 /** Where the leg's target is at `t`: `target(t)` when the map knows it, else the ignition snapshot carried on. */
@@ -71,9 +80,13 @@ const carried = (L: BurnLeg, t: number) => { const k = (t - L.t_start) / AU_M; r
 
 /** The ship's state at real time `t` on a leg ($space:_burn_state): position AU, velocity m per real s. */
 export function burnState(L: BurnLeg, t: number, target?: TargetAt): { pos: Vec; vel: Vec } {
-  const { R, Rd, Y, Yd } = burnProfile(L, t - L.t_start);
+  const tau = t - L.t_start;
+  const p = burnProfile(L, tau);
+  const { R, Y } = p;
+  // A turning axis: the rotating frame adds spin × (R, Y) to the rates along u and w.
+  const Rd = p.Rd - L.spin * Y, Yd = p.Yd + L.spin * R;
   const tg = (!L.inertial && L.tbody && target?.(L.tbody, t)) || carried(L, t);
-  const u = burnAxis(L);
+  const u = burnAxis(L, tau);
   const k = R / AU_M, j = Y / AU_M;
   return {
     pos: { x: tg.pos.x + L.toff.x + u.x * k - u.y * j, y: tg.pos.y + L.toff.y + u.y * k + u.x * j },

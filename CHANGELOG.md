@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.1
+
+- **Orbit changes follow the orbit.** Torchship now flies `nav orbit`, `nav orbit high/low` and `nav <body>` round the body you already orbit so that the ship keeps circling while it climbs or drops (before, it held its bearing and fell far behind). The map draws and flies these burns the same way: the course curves round the planet instead of running straight out, and the ship stays on it. Other burns are unchanged.
+- Server contract, additive: a leg's `spin` (rad per real s). Legs without it keep a fixed axis.
+
 ## 0.2.0
 
 - **Real flight paths.** Courses are drawn along the path the game flies: Torchship's turn-and-burn profile is ported to `src/burn.ts`, and it matches `$space:_burn_state` to within 10 m on live legs. The line rides the target and is shown relative to the frame you are viewing. A plotted course is dashed, the flown part solid; there is a flip tick, a limb waypoint, an aim crosshair with an ETA, and the target's arrival position. A limb route's leg 2 is dotted. A blocked plan is red.
