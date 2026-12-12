@@ -291,7 +291,13 @@ function polarState(pl, tau, p, B) {
     vel: { x: B.vel.x + rhod * c - rho * thd * s, y: B.vel.y + rhod * s + rho * thd * c }
   };
 }
-var polarSweep = (pl) => Math.abs((pl.w0 + pl.w1) * pl.tn / 2 + pl.ay / pl.rbar + pl.dth);
+function polarSweep(pl, L) {
+  const net = Math.abs((pl.w0 + pl.w1) * pl.tn / 2 + pl.ay / pl.rbar + pl.dth);
+  if (!L) return net;
+  const vmax = Math.abs(L.v0) + Math.abs(L.vl) + Math.abs(L.a) * L.t1;
+  const total = Math.max(Math.abs(pl.w0), Math.abs(pl.w1)) * pl.tn + vmax * pl.tn / pl.rbar + Math.abs(pl.dth);
+  return Math.max(net, total);
+}
 function sampleLeg(L, from, n, target) {
   const end = L.t_start + burnDuration(L);
   const t0 = Math.max(L.t_start, Math.min(from, end));
@@ -1298,7 +1304,7 @@ var MapView = class {
       const t0 = i === 0 ? Math.max(L.t_start, course.from) : L.t_start;
       const end = L.t_start + burnDuration(L);
       if (!(end > t0)) return;
-      const n = L.polar ? Math.min(1440, Math.max(N2, Math.ceil(polarSweep(L.polar) / 0.03))) : N2;
+      const n = L.polar ? Math.min(1440, Math.max(N2, Math.ceil(polarSweep(L.polar, L) / 0.03))) : N2;
       const pts = [];
       for (let k = 0; k <= n; k++) {
         const at = t0 + (end - t0) * (1 - Math.cos(Math.PI * k / n)) / 2;

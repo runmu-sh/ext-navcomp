@@ -246,6 +246,19 @@ test('burn: a co-orbital rendezvous (polar) flies round the shared body exactly 
       assert.ok(m < 10 && dv < 0.01, `PolarTerms at +${(s.t - L.t_start).toFixed(0)}s off by ${m} m, ${dv} m/s`);
     }
   }
+  // A live counter-orbiting leg (Driftwater orbits Earth the other way; retro 1): the ship reverses round Earth.
+  {
+    const b = BURNS.PolarRetro, L = M.legOf(b.leg);
+    assert.ok(L.polar, 'retro leg parses as polar');
+    const at = (id, t) => { const s = b.samples.find((x) => Math.abs(x.t - t) < 1e-3); return s && id === '4506' ? { pos: { x: s.bpos[0], y: s.bpos[1] }, vel: { x: s.bvel[0], y: s.bvel[1] } } : null; };
+    for (const s of b.samples) {
+      const st = M.burnState(L, s.t, at);
+      const m = Math.hypot(st.pos.x - s.pos[0], st.pos.y - s.pos[1]) * M.AU_M, dv = Math.hypot(st.vel.x - s.vel[0], st.vel.y - s.vel[1]);
+      assert.ok(m < 10 && dv < 0.01, `PolarRetro at +${(s.t - L.t_start).toFixed(0)}s off by ${m} m, ${dv} m/s`);
+    }
+    // The net angle under-counts a reversing leg; given the leg, the sampling bound covers the whole turning.
+    assert.ok(M.polarSweep(L.polar, L) > M.polarSweep(L.polar) && M.polarSweep(L.polar, L) > 2, `retro sweep ${M.polarSweep(L.polar, L)}`);
+  }
   // The slow one winds 2.4 times round Earth; the map samples it finely enough to stay round.
   assert.ok(M.polarSweep(M.legOf(BURNS.PolarSlow.leg).polar) > 4 * Math.PI);
   // Old servers and straight legs: no polar (0 or missing); a broken map is ignored.

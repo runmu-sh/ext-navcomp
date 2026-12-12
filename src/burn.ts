@@ -141,8 +141,19 @@ function polarState(pl: PolarMap, tau: number, p: { R: number; Rd: number; Y: nu
   };
 }
 
-/** The angle (rad) a polar leg turns round its body from ignition to arrival: the drift plus the unrolled arc and residual. */
-export const polarSweep = (pl: PolarMap): number => Math.abs(((pl.w0 + pl.w1) * pl.tn) / 2 + pl.ay / pl.rbar + pl.dth);
+/**
+ * The angle (rad) a polar leg turns round its body from ignition to arrival, for sampling: the drift plus the unrolled
+ * arc and residual. A counter-orbiting leg (Torchship 2026-12-12, `retro`: the frame turns at the target's rate and the
+ * ship's own opposite rate rides in the profile's v0/vl) reverses round the body, so the net angle under-counts what is
+ * drawn; with the leg given, the bound is the total turning instead: |drift| + (peak arc speed × tn) / rbar + |dth|.
+ */
+export function polarSweep(pl: PolarMap, L?: BurnLeg): number {
+  const net = Math.abs(((pl.w0 + pl.w1) * pl.tn) / 2 + pl.ay / pl.rbar + pl.dth);
+  if (!L) return net;
+  const vmax = Math.abs(L.v0) + Math.abs(L.vl) + Math.abs(L.a) * L.t1;
+  const total = (Math.max(Math.abs(pl.w0), Math.abs(pl.w1)) * pl.tn) + (vmax * pl.tn) / pl.rbar + Math.abs(pl.dth);
+  return Math.max(net, total);
+}
 
 /** Positions along a leg at `n` + 1 evenly spaced times from `from` (clamped to the leg) to its arrival. */
 export function sampleLeg(L: BurnLeg, from: number, n: number, target?: TargetAt): { t: number; pos: Vec }[] {

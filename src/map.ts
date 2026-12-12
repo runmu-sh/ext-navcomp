@@ -629,7 +629,7 @@ export class MapView {
       if (!(end > t0)) return;
       // Samples bunch where the ship is slow (ignition, arrival) so the ends stay smooth: u in [0,1] → (1 − cos πu)/2.
       // A co-orbital (polar) leg winds round its body, up to a few turns on a slow burn: keep the steps a few degrees of arc.
-      const n = L.polar ? Math.min(1440, Math.max(N, Math.ceil(polarSweep(L.polar) / 0.03))) : N;
+      const n = L.polar ? Math.min(1440, Math.max(N, Math.ceil(polarSweep(L.polar, L) / 0.03))) : N;
       const pts: { t: number; s: Vec }[] = [];
       for (let k = 0; k <= n; k++) { const at = t0 + (end - t0) * (1 - Math.cos((Math.PI * k) / n)) / 2; pts.push({ t: at, s: proj(rel(burnState(L, at, tgt).pos, at)) }); }
       const stroke = (from: number, to: number, dash: number[]) => {
