@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.2
+
+- **Rendezvous in orbit follow the orbit.** Torchship now flies a rendezvous with a ship or station that orbits the same body as you round that body: the ship keeps circling while it climbs or drops to the target's orbit and catches it up, instead of cutting straight across (which ran through the planet or took days). The map draws and flies these burns the same way, so the course winds round the planet, several times on a slow burn, and ends on the target. It matches `$space:_burn_state` to well under a metre on live legs. A burning ship on such a leg is shown in that body's frame. Other burns are unchanged.
+- Server contract, additive: a leg's `polar` map (`body` as an id, the rest numbers, `u` a pair). Legs without it, or with `0`, are straight as before.
+
 ## 0.2.1
 
 - **Orbit changes follow the orbit.** Torchship now flies `nav orbit`, `nav orbit high/low` and `nav <body>` round the body you already orbit so that the ship keeps circling while it climbs or drops (before, it held its bearing and fell far behind). The map draws and flies these burns the same way: the course curves round the planet instead of running straight out, and the ship stays on it. Other burns are unchanged.

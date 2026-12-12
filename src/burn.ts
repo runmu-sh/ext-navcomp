@@ -11,6 +11,13 @@
  *   game sets `spin` (rad per real s) and u turns by spin·τ, so the ship keeps going round the body while it climbs
  *   or drops instead of freezing its bearing (Torchship 2026-12-11). The turning adds spin × offset to the velocity.
  *
+ *   A co-orbital rendezvous (a ship or station on an orbit round the body the ship already orbits) carries `polar`
+ *   instead (Torchship 2026-12-11, #4578:_coorbit_leg): the leg is flown in polar coordinates about that body B, not
+ *   as a straight line. The bearing round B blends from the ship's own angular rate w0 at ignition to the target's
+ *   w1 at arrival (following the orbit round is not thrust); the 1D profile above flies only the "unrolled" leg in
+ *   the (radius, arc at rbar) plane along polar.u to the aim (ax, ay); smoothstep/Hermite terms take up the last
+ *   residuals dth, drho, drd, so the ship arrives on the target, matched. Position = B(t) + ρ·(cos θ, sin θ).
+ *
  * A leg is what Ship.Nav (`under_way.burn`, `plan.legs[]`) and Space.Traffic (`vessels[].burn`) carry: the
  * #4709:_burn_desc keys. Times are real unix seconds (ftime), lengths m, speeds m per real s, accel m per real s².
  */
@@ -28,8 +35,21 @@ export interface BurnLeg {
   toff: Vec;
   /** rad per real s the axis u turns (an orbit change round the body already orbited); 0: a fixed axis. */
   spin: number;
+  /** A co-orbital rendezvous flown round a shared body ($space:_burn_state's polar branch); null: a straight leg. */
+  polar: PolarMap | null;
   /** A plan's later leg: an estimate the game re-solves at the handoff. */
   est: boolean;
+}
+
+/**
+ * The `polar` map of a co-orbital leg (#4578:_coorbit_leg, sent by $gmcp:_burn_wire): `body` = the shared body's id;
+ * rs, rbar (the arc radius), ax, ay (the unrolled aim), drho in m; th0, dth in rad; w0, w1 in rad per real s; tn real
+ * s (the leg's arrival, = the profile's tf); drd m per real s (the target's radial rate at arrival); u the unit
+ * direction of the unrolled leg.
+ */
+export interface PolarMap {
+  body: string; rs: number; th0: number; w0: number; w1: number; tn: number; rbar: number;
+  ax: number; ay: number; u: Vec; dth: number; drho: number; drd: number;
 }
 
 /** The 1D profile at τ s after ignition: range R from the aim along u, its rate, side offset Y along w, its rate. */
@@ -54,7 +74,7 @@ export function burnProfile(L: BurnLeg, tau: number): { R: number; Rd: number; Y
   return { R: L.init_dist - sg * s, Rd: -sg * sd, Y, Yd };
 }
 
-/** Seconds from ignition to arrival at the aim (the end of the brake; a pass: the end of the thrust). */
+/** Seconds from ignition to arrival at the aim (the end of the brake; a pass: the end of the thrust). A polar leg's is its `tn`. */
 export function burnDuration(L: BurnLeg): number {
   const a = Math.abs(L.a), vp = L.v0 + a * L.t1;
   return L.pass ? L.t1 : L.t1 + L.coast + (a > 0 ? (vp - L.ve) / a : 0);
@@ -78,10 +98,16 @@ export function burnAxis(L: BurnLeg, tau = 0): Vec {
 export type TargetAt = (id: string, t: number) => { pos: Vec; vel: Vec } | null;
 const carried = (L: BurnLeg, t: number) => { const k = (t - L.t_start) / AU_M; return { pos: { x: L.tpos0.x + L.tvel0.x * k, y: L.tpos0.y + L.tvel0.y * k }, vel: L.tvel0 }; };
 
-/** The ship's state at real time `t` on a leg ($space:_burn_state): position AU, velocity m per real s. */
-export function burnState(L: BurnLeg, t: number, target?: TargetAt): { pos: Vec; vel: Vec } {
+/**
+ * The ship's state at real time `t` on a leg ($space:_burn_state): position AU, velocity m per real s. A polar leg
+ * places its shared body with `body` (default `target`; the game reads the body's live state at every depth, as a
+ * body never recurses); one whose body the map cannot place falls back to the straight leg.
+ */
+export function burnState(L: BurnLeg, t: number, target?: TargetAt, body: TargetAt | undefined = target): { pos: Vec; vel: Vec } {
   const tau = t - L.t_start;
   const p = burnProfile(L, tau);
+  const pl = L.polar, B = pl && pl.body ? body?.(pl.body, t) : null;
+  if (pl && B) return polarState(pl, tau, p, B);
   const { R, Y } = p;
   // A turning axis: the rotating frame adds spin × (R, Y) to the rates along u and w.
   const Rd = p.Rd - L.spin * Y, Yd = p.Yd + L.spin * R;
@@ -93,6 +119,30 @@ export function burnState(L: BurnLeg, t: number, target?: TargetAt): { pos: Vec;
     vel: { x: tg.vel.x + Rd * u.x - Yd * u.y, y: tg.vel.y + Rd * u.y + Yd * u.x },
   };
 }
+
+/** The polar branch of $space:_burn_state, line for line: profile p at τ, the shared body's state B at t. */
+function polarState(pl: PolarMap, tau: number, p: { R: number; Rd: number; Y: number; Yd: number }, B: { pos: Vec; vel: Vec }): { pos: Vec; vel: Vec } {
+  const { R, Rd, Y, Yd } = p;
+  const u1 = pl.u.x, u2 = pl.u.y, tn = pl.tn;
+  const tc = Math.min(Math.max(tau, 0), tn);
+  const x = tn > 0 ? tc / tn : 1;
+  const ss = x * x * (3 - 2 * x);
+  const sd = tn > 0 && tau > 0 && tau < tn ? (6 * x * (1 - x)) / tn : 0;
+  const drd = pl.drd;
+  const rho = pl.ax + u1 * R - u2 * Y + pl.drho * ss + drd * (tn * x * x * (x - 1) + (tau - tc));
+  const arc = pl.ay + u2 * R + u1 * Y;
+  const th = pl.th0 + pl.w0 * tc + ((pl.w1 - pl.w0) * tc * tc) / (2 * Math.max(tn, 1e-9)) + pl.w1 * (tau - tc) + arc / pl.rbar + pl.dth * ss;
+  const rhod = u1 * Rd - u2 * Yd + pl.drho * sd + drd * (tau < tn ? x * (3 * x - 2) : 1);
+  const thd = (tau < tn ? pl.w0 + (pl.w1 - pl.w0) * x : pl.w1) + (u2 * Rd + u1 * Yd) / pl.rbar + pl.dth * sd;
+  const c = Math.cos(th), s = Math.sin(th), k = rho / AU_M;
+  return {
+    pos: { x: B.pos.x + c * k, y: B.pos.y + s * k },
+    vel: { x: B.vel.x + rhod * c - rho * thd * s, y: B.vel.y + rhod * s + rho * thd * c },
+  };
+}
+
+/** The angle (rad) a polar leg turns round its body from ignition to arrival: the drift plus the unrolled arc and residual. */
+export const polarSweep = (pl: PolarMap): number => Math.abs(((pl.w0 + pl.w1) * pl.tn) / 2 + pl.ay / pl.rbar + pl.dth);
 
 /** Positions along a leg at `n` + 1 evenly spaced times from `from` (clamped to the leg) to its arrival. */
 export function sampleLeg(L: BurnLeg, from: number, n: number, target?: TargetAt): { t: number; pos: Vec }[] {

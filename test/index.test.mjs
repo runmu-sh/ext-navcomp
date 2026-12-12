@@ -145,7 +145,8 @@ test('burn: the ported profile matches $space:_burn_state on live legs (a 0.92 A
   for (const [name, b] of Object.entries(BURNS)) {
     const L = M.legOf(b.leg);
     assert.ok(L, `${name} parses`);
-    const at = (id, t) => { const s = b.samples.reduce((m, x) => (Math.abs(x.t - t) < Math.abs(m.t - t) ? x : m)); return Math.abs(s.t - t) < 1e-3 ? { pos: { x: s.tpos[0], y: s.tpos[1] }, vel: { x: 0, y: 0 } } : null; };
+    // (A polar leg's shared body is replayed from its own samples, bpos.)
+    const at = (id, t) => { const s = b.samples.reduce((m, x) => (Math.abs(x.t - t) < Math.abs(m.t - t) ? x : m)); const p = id === b.leg.polar?.body ? s.bpos : s.tpos; return Math.abs(s.t - t) < 1e-3 ? { pos: { x: p[0], y: p[1] }, vel: { x: 0, y: 0 } } : null; };
     for (const s of b.samples) {
       const st = M.burnState(L, s.t, at);
       const km = Math.hypot(st.pos.x - s.pos[0], st.pos.y - s.pos[1]) * M.AU_KM;
@@ -193,6 +194,76 @@ test('burn: an orbit change round the body already orbited turns with the orbit 
   // Legs from an older server have no spin key: a fixed axis.
   const { spin, ...old } = b.leg; void spin;
   assert.equal(M.legOf(old).spin, 0);
+});
+
+test('burn: a co-orbital rendezvous (polar) flies round the shared body exactly as $space:_burn_state does', () => {
+  // Captured live by eval (nothing flown): fx8 in a 250 km Earth orbit -> the Torch, at 0.5 G and at 0.04 G (2.4 turns).
+  const c = M.catalogOf(SYSTEM);
+  for (const name of ['Polar', 'PolarSlow']) {
+    const b = BURNS[name];
+    const L = M.legOf(b.leg);
+    assert.equal(L.polar.body, '4506', `${name}: polar.body is Earth's id`);
+    assert.deepEqual(L.polar.u, { x: b.leg.polar.u[0], y: b.leg.polar.u[1] });
+    // The body (and the target) replayed from the game's own world_state at each sample: only the port is under test.
+    const at = (id, t) => { const s = b.samples.find((x) => Math.abs(x.t - t) < 1e-3); if (!s) return null; const [p, v] = id === '4506' ? [s.bpos, s.bvel] : [s.tpos, s.tvel]; return { pos: { x: p[0], y: p[1] }, vel: { x: v[0], y: v[1] } }; };
+    for (const s of b.samples) {
+      const st = M.burnState(L, s.t, at);
+      const m = Math.hypot(st.pos.x - s.pos[0], st.pos.y - s.pos[1]) * M.AU_M;
+      assert.ok(m < 10, `${name} at +${(s.t - L.t_start).toFixed(0)}s off by ${m} m`);
+      const dv = Math.hypot(st.vel.x - s.vel[0], st.vel.y - s.vel[1]);
+      assert.ok(dv < 0.01, `${name} velocity at +${(s.t - L.t_start).toFixed(0)}s off by ${dv} m/s`);
+    }
+    assert.ok(Math.abs(M.burnDuration(L) - b.tf) < 1e-3, `${name} duration ${M.burnDuration(L)} vs ${b.tf}`);
+    assert.ok(Math.abs(M.burnDuration(L) - L.polar.tn) < 1e-6, `${name}: the profile ends at polar.tn`);
+    assert.ok(Math.abs(M.burnFlip(L) - b.t_flip) < 1e-3, `${name} flip`);
+    // Arrival is on the target, matched (stop 0).
+    const end = b.samples.find((s) => Math.abs(s.t - (L.t_start + b.tf)) < 1e-3);
+    assert.ok(Math.hypot(end.pos[0] - end.tpos[0], end.pos[1] - end.tpos[1]) * M.AU_M < 1 && Math.hypot(end.vel[0] - end.tvel[0], end.vel[1] - end.tvel[1]) < 0.01, `${name} arrives matched`);
+    // With the catalog's own Earth (no replay) the ship sits where the game put it relative to Earth.
+    const live = M.targetAt(c, null, c.now);
+    for (const s of b.samples) {
+      const st = M.burnState(L, s.t, live), e = live('4506', s.t);
+      const m = Math.hypot(st.pos.x - e.pos.x - (s.pos[0] - s.bpos[0]), st.pos.y - e.pos.y - (s.pos[1] - s.bpos[1])) * M.AU_M;
+      assert.ok(m < 10, `${name} relative to the catalog's Earth at +${(s.t - L.t_start).toFixed(0)}s off by ${m} m`);
+      // It never cuts through Earth: the path keeps at least the start radius (250 km up) on this climb.
+      assert.ok(Math.hypot(st.pos.x - e.pos.x, st.pos.y - e.pos.y) * M.AU_M >= L.polar.rs - 1, `${name} dips below the start orbit`);
+    }
+    // The straight leg the client drew before is far off mid-burn.
+    const mid = b.samples[Math.floor(b.samples.length / 2)], flat = M.burnState({ ...L, polar: null }, mid.t, at);
+    assert.ok(Math.hypot(flat.pos.x - mid.pos[0], flat.pos.y - mid.pos[1]) * M.AU_KM > 300, `${name}: a straight leg is far off`);
+    // A polar leg whose body the map cannot place is drawn as the straight leg (it does not throw).
+    const st = M.burnState(L, mid.t, (id, t) => (id === '4506' ? null : at(id, t)));
+    assert.ok(Math.hypot(st.pos.x - flat.pos.x, st.pos.y - flat.pos.y) * M.AU_M < 1e-3);
+  }
+  // Every term of the branch (v0/vl in the unrolled profile, the drho smoothstep, the drd Hermite, a constant rate
+  // w0 = w1, past tn): the live 0.5 G descriptor with those keys set by hand in eval, through the MOO's own _burn_state.
+  {
+    const b = BURNS.PolarTerms, L = M.legOf(b.leg);
+    const at = (id, t) => { const s = b.samples.find((x) => Math.abs(x.t - t) < 1e-3); return s ? { pos: { x: s.bpos[0], y: s.bpos[1] }, vel: { x: s.bvel[0], y: s.bvel[1] } } : null; };
+    for (const s of b.samples) {
+      const st = M.burnState(L, s.t, at);
+      const m = Math.hypot(st.pos.x - s.pos[0], st.pos.y - s.pos[1]) * M.AU_M, dv = Math.hypot(st.vel.x - s.vel[0], st.vel.y - s.vel[1]);
+      assert.ok(m < 10 && dv < 0.01, `PolarTerms at +${(s.t - L.t_start).toFixed(0)}s off by ${m} m, ${dv} m/s`);
+    }
+  }
+  // The slow one winds 2.4 times round Earth; the map samples it finely enough to stay round.
+  assert.ok(M.polarSweep(M.legOf(BURNS.PolarSlow.leg).polar) > 4 * Math.PI);
+  // Old servers and straight legs: no polar (0 or missing); a broken map is ignored.
+  const { polar, ...old } = BURNS.Polar.leg; void polar;
+  assert.equal(M.legOf(old).polar, null);
+  assert.equal(M.legOf({ ...old, polar: 0 }).polar, null);
+  assert.equal(M.legOf({ ...old, polar: { ...BURNS.Polar.leg.polar, body: '' } }).polar, null);
+  assert.equal(M.legOf({ ...old, polar: { ...BURNS.Polar.leg.polar, rbar: 0 } }).polar, null);
+  const { drd, ...noDrd } = BURNS.Polar.leg.polar; void drd;
+  assert.equal(M.legOf({ ...old, polar: noDrd }).polar.drd, 0, 'drd is optional (circular targets)');
+  // A burning ship in traffic flies its polar leg round the catalog's Earth, and is shown in Earth's frame even when
+  // it chases a ship the catalog does not know.
+  const b = BURNS.Polar, s = b.samples[4];
+  const tr = M.trafficOf({ ...TRAFFIC, vessels: [{ ...TRAFFIC.vessels[0], burning: 1, o: null, parent: null, pos: b.leg.opos, burn: { ...b.leg, tbody: 'nosuchship' } }] });
+  const p = M.vesselPos(c, tr.vessels[0], s.t, TRAFFIC.now, undefined, tr), e = M.posOf(c, c.bodies.get('4506'), s.t);
+  assert.ok(Math.hypot(p.x - e.x - (s.pos[0] - s.bpos[0]), p.y - e.y - (s.pos[1] - s.bpos[1])) * M.AU_M < 10, 'traffic rides the polar leg');
+  assert.equal(M.frameOfVessel(M.catalogOf({ ...SYSTEM, now: b.leg.t_start }), tr.vessels[0]), '4506');
+  assert.equal(M.frameOfVessel(M.catalogOf({ ...SYSTEM, now: b.leg.t_start }), { ...tr.vessels[0], burn: { ...tr.vessels[0].burn, polar: null } }), '4503', 'without polar: the root');
 });
 
 test('burn: Ship.Nav carries plan.legs and under_way.burn; a burning ship in traffic flies its leg', () => {

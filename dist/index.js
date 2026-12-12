@@ -257,9 +257,11 @@ var carried = (L, t) => {
   const k = (t - L.t_start) / AU_M;
   return { pos: { x: L.tpos0.x + L.tvel0.x * k, y: L.tpos0.y + L.tvel0.y * k }, vel: L.tvel0 };
 };
-function burnState(L, t, target) {
+function burnState(L, t, target, body = target) {
   const tau = t - L.t_start;
   const p = burnProfile(L, tau);
+  const pl = L.polar, B = pl && pl.body ? body?.(pl.body, t) : null;
+  if (pl && B) return polarState(pl, tau, p, B);
   const { R: R2, Y } = p;
   const Rd = p.Rd - L.spin * Y, Yd = p.Yd + L.spin * R2;
   const tg = !L.inertial && L.tbody && target?.(L.tbody, t) || carried(L, t);
@@ -270,6 +272,26 @@ function burnState(L, t, target) {
     vel: { x: tg.vel.x + Rd * u.x - Yd * u.y, y: tg.vel.y + Rd * u.y + Yd * u.x }
   };
 }
+function polarState(pl, tau, p, B) {
+  const { R: R2, Rd, Y, Yd } = p;
+  const u1 = pl.u.x, u2 = pl.u.y, tn = pl.tn;
+  const tc = Math.min(Math.max(tau, 0), tn);
+  const x = tn > 0 ? tc / tn : 1;
+  const ss = x * x * (3 - 2 * x);
+  const sd = tn > 0 && tau > 0 && tau < tn ? 6 * x * (1 - x) / tn : 0;
+  const drd = pl.drd;
+  const rho = pl.ax + u1 * R2 - u2 * Y + pl.drho * ss + drd * (tn * x * x * (x - 1) + (tau - tc));
+  const arc = pl.ay + u2 * R2 + u1 * Y;
+  const th = pl.th0 + pl.w0 * tc + (pl.w1 - pl.w0) * tc * tc / (2 * Math.max(tn, 1e-9)) + pl.w1 * (tau - tc) + arc / pl.rbar + pl.dth * ss;
+  const rhod = u1 * Rd - u2 * Yd + pl.drho * sd + drd * (tau < tn ? x * (3 * x - 2) : 1);
+  const thd = (tau < tn ? pl.w0 + (pl.w1 - pl.w0) * x : pl.w1) + (u2 * Rd + u1 * Yd) / pl.rbar + pl.dth * sd;
+  const c = Math.cos(th), s = Math.sin(th), k = rho / AU_M;
+  return {
+    pos: { x: B.pos.x + c * k, y: B.pos.y + s * k },
+    vel: { x: B.vel.x + rhod * c - rho * thd * s, y: B.vel.y + rhod * s + rho * thd * c }
+  };
+}
+var polarSweep = (pl) => Math.abs((pl.w0 + pl.w1) * pl.tn / 2 + pl.ay / pl.rbar + pl.dth);
 function sampleLeg(L, from, n, target) {
   const end = L.t_start + burnDuration(L);
   const t0 = Math.max(L.t_start, Math.min(from, end));
@@ -315,8 +337,16 @@ function legOf(v) {
     inertial: bool(v.inertial),
     toff: vec(v.toff) ?? v0,
     spin: num(v.spin),
+    polar: polarOf(v.polar),
     est: bool(v.est)
   };
+}
+var POLAR_NUMS = ["rs", "th0", "w0", "w1", "tn", "rbar", "ax", "ay", "dth", "drho"];
+function polarOf(v) {
+  if (!isObj(v) || !ref(v.body) || POLAR_NUMS.some((k) => typeof v[k] !== "number" || !Number.isFinite(v[k])) || !(num(v.rbar) > 0)) return null;
+  const u = vec(v.u);
+  if (!u) return null;
+  return { body: ref(v.body), rs: num(v.rs), th0: num(v.th0), w0: num(v.w0), w1: num(v.w1), tn: num(v.tn), rbar: num(v.rbar), ax: num(v.ax), ay: num(v.ay), u, dth: num(v.dth), drho: num(v.drho), drd: num(v.drd) };
 }
 var legsOf = (v) => Array.isArray(v) ? v.map(legOf).filter((l) => !!l) : [];
 function elementsOf(v) {
@@ -455,7 +485,10 @@ function vesselState(cat, v, t, sentAt, traffic, depth = 1, memo) {
     const l = localPos(v.o, parent.mu, t);
     return { pos: { x: base.x + l.x, y: base.y + l.y }, vel: v.vel };
   }
-  if (v.burning && v.burn && cat) return burnState(v.burn, t, depth < 3 ? targetAt(cat, traffic, sentAt, depth + 1) : void 0);
+  if (v.burning && v.burn && cat) {
+    const at = targetAt(cat, traffic, sentAt, depth + 1);
+    return burnState(v.burn, t, depth < 3 ? at : void 0, at);
+  }
   const dt = t - sentAt;
   return { pos: { x: v.pos.x + v.vel.x * dt / AU_M, y: v.pos.y + v.vel.y * dt / AU_M }, vel: v.vel };
 }
@@ -496,8 +529,8 @@ function frameExtent(cat, id, vessels = []) {
 }
 function frameOfVessel(cat, v) {
   if (!v.burning) return v.parent && cat.bodies.has(v.parent) ? v.parent : cat.rootId;
-  const tb = v.burn?.tbody || v.target;
-  const tgt = cat.bodies.get(tb) ?? cat.stations.get(tb);
+  const tb = v.burn?.tbody || v.target, pb = v.burn?.polar?.body ?? "";
+  const tgt = cat.bodies.get(tb) ?? cat.stations.get(tb) ?? cat.bodies.get(pb);
   if (!tgt) return cat.rootId;
   const start = tgt.kind === "body" && hasFrame(cat, tgt.id) ? tgt.id : tgt.parent;
   for (const f of start ? chainOf(cat, start).reverse() : []) {
@@ -1265,9 +1298,10 @@ var MapView = class {
       const t0 = i === 0 ? Math.max(L.t_start, course.from) : L.t_start;
       const end = L.t_start + burnDuration(L);
       if (!(end > t0)) return;
+      const n = L.polar ? Math.min(1440, Math.max(N2, Math.ceil(polarSweep(L.polar) / 0.03))) : N2;
       const pts = [];
-      for (let k = 0; k <= N2; k++) {
-        const at = t0 + (end - t0) * (1 - Math.cos(Math.PI * k / N2)) / 2;
+      for (let k = 0; k <= n; k++) {
+        const at = t0 + (end - t0) * (1 - Math.cos(Math.PI * k / n)) / 2;
         pts.push({ t: at, s: proj(rel(burnState(L, at, tgt).pos, at)) });
       }
       const stroke = (from, to, dash) => {
@@ -1288,11 +1322,11 @@ var MapView = class {
       const fl = burnFlip(L);
       if (fl && fl > t0 && fl < end) {
         const a = proj(rel(burnState(L, fl - 1, tgt).pos, fl - 1)), b = proj(rel(burnState(L, fl + 1, tgt).pos, fl + 1));
-        const nx = -(b.y - a.y), ny = b.x - a.x, n = Math.hypot(nx, ny) || 1;
+        const nx = -(b.y - a.y), ny = b.x - a.x, n2 = Math.hypot(nx, ny) || 1;
         const m = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
         ctx.beginPath();
-        ctx.moveTo(m.x - 5 * nx / n, m.y - 5 * ny / n);
-        ctx.lineTo(m.x + 5 * nx / n, m.y + 5 * ny / n);
+        ctx.moveTo(m.x - 5 * nx / n2, m.y - 5 * ny / n2);
+        ctx.lineTo(m.x + 5 * nx / n2, m.y + 5 * ny / n2);
         ctx.stroke();
         if (fl > t) label(COPY.markFlip, m.x, m.y + 7, false, color, 3);
       }
@@ -1909,6 +1943,7 @@ export {
   fmtIC,
   fmtKms,
   frameExtent,
+  frameOfVessel,
   legOf,
   localPos,
   meanMotion,
@@ -1917,6 +1952,7 @@ export {
   orbitSpeed,
   period,
   planOf,
+  polarSweep,
   posOf,
   projector,
   sampleLeg,
