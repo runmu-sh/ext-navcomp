@@ -11,6 +11,7 @@
  */
 import { h } from '@muclient/sdk';
 import { COPY } from './copy';
+import type { BurnLeg } from './burn';
 import { tagOf, type Catalog, type Nav, type NavContact } from './model';
 import { AU_KM, fmtDist, fmtDur, fmtG, fmtKms } from './orbit';
 
@@ -20,6 +21,15 @@ export interface NavDeps {
   send(cmd: string): void;
   /** Show a thing on the System map. */
   show(id: string): void;
+}
+
+/**
+ * The Route row, as the console words it: `spiral out from Earth` when the leg (the plan's first, or the one under way)
+ * is a spiral departure, `via <body>` for a limb route. Ship.Nav's `route` is only the body's name, so on leg 2 of a
+ * spiral route (the leg flown after the hand-off carries no `spiral`) it reads `via Earth`. Exported for tests.
+ */
+export function routeText(route: string, leg: BurnLeg | null): string {
+  return leg?.spiral ? COPY.spiralOut(route) : COPY.via(route);
 }
 
 /** One target row of the picker. */
@@ -146,7 +156,7 @@ export class NavView {
         [COPY.progress, progress],
         [uw.pass ? COPY.passIn : COPY.eta, fmtDur(uw.eta)],
         [COPY.hBurn, fmtG(uw.g)],
-        ...(uw.route ? [[COPY.route, COPY.via(uw.route)] as [string, string]] : []),
+        ...(uw.route ? [[COPY.route, routeText(uw.route, uw.burn)] as [string, string]] : []),
         ...(uw.replan ? [[COPY.replan, uw.replan] as [string, string]] : []),
       ]));
       out.push(...this.lines(uw.warnings, 'nv-warning'));
@@ -172,7 +182,7 @@ export class NavView {
         if (Number.isFinite(p.pct)) rows.push([COPY.fuel, `${(p.pct * 100).toFixed(1)}%`, p.pct > 1 ? 't-alert' : p.pct > 0.5 ? 't-gold' : '']);
         if (p.closing_kms !== null) rows.push([COPY.closing, fmtKms(p.closing_kms)]);
         if (p.vp_kms !== null) rows.push([COPY.passSpeed, fmtKms(p.vp_kms)]);
-        if (p.route) rows.push([COPY.route, COPY.via(p.route)]);
+        if (p.route) rows.push([COPY.route, routeText(p.route, p.legs[0] ?? null)]);
         out.push(this.kv(rows));
         out.push(...this.lines(p.errors, 'nv-error'), ...this.lines(p.warnings, 'nv-warning'));
         const acts = h('div', { class: 'acts' });

@@ -5,7 +5,7 @@
  */
 import { h } from '@muclient/sdk';
 import { COPY } from './copy';
-import { burnDuration, burnFlip, burnState, polarSweep, type BurnLeg } from './burn';
+import { burnDuration, burnFlip, burnState, polarSweep, spiralSweep, spiralTimes, type BurnLeg, type SpiralMap } from './burn';
 import { chainOf, childBodies, frameExtent, frameOfVessel, frameSites, frameStations, hasFrame, posOf, targetAt, vesselPos, type Body, type Catalog, type Nav, type Site, type Station, type Thing, type Traffic, type Vessel } from './model';
 import { AU_M, ellipse, fmtDist, fmtDur, fmtIC, fmtKms, orbitSpeed, period, type Vec } from './orbit';
 
@@ -629,9 +629,16 @@ export class MapView {
       if (!(end > t0)) return;
       // Samples bunch where the ship is slow (ignition, arrival) so the ends stay smooth: u in [0,1] → (1 − cos πu)/2.
       // A co-orbital (polar) leg winds round its body, up to a few turns on a slow burn: keep the steps a few degrees of arc.
-      const n = L.polar ? Math.min(1440, Math.max(N, Math.ceil(polarSweep(L.polar, L) / 0.03))) : N;
       const pts: { t: number; s: Vec }[] = [];
-      for (let k = 0; k <= n; k++) { const at = t0 + (end - t0) * (1 - Math.cos((Math.PI * k) / n)) / 2; pts.push({ t: at, s: proj(rel(burnState(L, at, tgt).pos, at)) }); }
+      if (L.spiral) {
+        // A spiral departure winds out round its body, a dozen turns or more at 0.01 G: even steps of its phase (the angle
+        // turned), SPIRAL_PER_TURN a turn, at least N and at most SPIRAL_MAX in all (a longer spiral gets fewer a turn).
+        const n = spiralSamples(L.spiral, t0 - L.t_start);
+        for (const at of spiralTimes(L as BurnLeg & { spiral: SpiralMap }, t0, end, n)) pts.push({ t: at, s: proj(rel(burnState(L, at, tgt).pos, at)) });
+      } else {
+        const n = L.polar ? Math.min(1440, Math.max(N, Math.ceil(polarSweep(L.polar, L) / 0.03))) : N;
+        for (let k = 0; k <= n; k++) { const at = t0 + (end - t0) * (1 - Math.cos((Math.PI * k) / n)) / 2; pts.push({ t: at, s: proj(rel(burnState(L, at, tgt).pos, at)) }); }
+      }
       const stroke = (from: number, to: number, dash: number[]) => {
         const seg = pts.filter((q) => q.t >= from && q.t <= to);
         if (seg.length < 2) return;
@@ -652,11 +659,13 @@ export class MapView {
       }
       const last = i === course.legs.length - 1;
       const ep = pts.at(-1)!.s;
-      if (!last) { diamond(ctx, ep.x, ep.y, 3.5, color); label(COPY.markLimb, ep.x, ep.y + 7, false, P.dim, 3); return; }
+      // The end of leg 1: a limb waypoint, or where a spiral departure hands off to leg 2 (clear of the body's pull).
+      const mark = L.spiral ? COPY.markClear : COPY.markLimb;
+      if (!last) { diamond(ctx, ep.x, ep.y, 3.5, color); label(mark, ep.x, ep.y + 7, false, P.dim, 3); return; }
       if (course.then) {
-        // Leg 1 of a limb route under way: leg 2 is solved at the limb, so only where it ends is known.
+        // Leg 1 of a limb or spiral route under way: leg 2 is solved at the hand-off, so only where it ends is known.
         const tg = tgt(course.then.id, course.then.t);
-        diamond(ctx, ep.x, ep.y, 3.5, color); label(COPY.markLimb, ep.x, ep.y + 7, false, P.dim, 3);
+        diamond(ctx, ep.x, ep.y, 3.5, color); label(mark, ep.x, ep.y + 7, false, P.dim, 3);
         if (!tg) return;
         const q = proj(rel(tg.pos, course.then.t));
         ctx.setLineDash([2, 4]); ctx.beginPath(); ctx.moveTo(ep.x, ep.y); ctx.lineTo(q.x, q.y); ctx.stroke(); ctx.setLineDash([]);
@@ -677,6 +686,14 @@ export class MapView {
     });
     ctx.restore();
   }
+}
+
+/** Samples a turn on a spiral departure's course, and the most in all (past SPIRAL_MAX / SPIRAL_PER_TURN = 16 turns, fewer a turn). */
+export const SPIRAL_PER_TURN = 128, SPIRAL_MAX = 2048;
+/** How many steps drawCourse takes along a spiral departure from τ to its hand-off. Exported for tests. */
+export function spiralSamples(sp: SpiralMap, tau = 0): number {
+  const turns = spiralSweep(sp, tau) / TAU;
+  return Math.max(96, Math.min(SPIRAL_MAX, Math.ceil(turns * SPIRAL_PER_TURN)));
 }
 
 /** What the course line is made of: the legs, the time the path starts, whether it is being flown. */

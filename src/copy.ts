@@ -55,6 +55,7 @@ export const COPY = {
   // course marks drawn on the map (uppercase via the canvas)
   markFlip: 'flip',
   markLimb: 'limb',
+  markClear: 'clear',
   markArrive: (d: string) => `eta ${d}`,
   fRange: 'Range',
   fStations: 'Stations',
@@ -85,6 +86,7 @@ export const COPY = {
   passSpeed: 'Pass speed',
   route: 'Route',
   via: (body: string) => `via ${body}`,
+  spiralOut: (body: string) => `spiral out from ${body}`,
   phase: 'Phase',
   progress: 'Progress',
   replan: 'Replan',

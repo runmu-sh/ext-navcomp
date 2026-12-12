@@ -55,6 +55,7 @@ var COPY = {
   // course marks drawn on the map (uppercase via the canvas)
   markFlip: "flip",
   markLimb: "limb",
+  markClear: "clear",
   markArrive: (d) => `eta ${d}`,
   fRange: "Range",
   fStations: "Stations",
@@ -84,6 +85,7 @@ var COPY = {
   passSpeed: "Pass speed",
   route: "Route",
   via: (body) => `via ${body}`,
+  spiralOut: (body) => `spiral out from ${body}`,
   phase: "Phase",
   progress: "Progress",
   replan: "Replan",
@@ -240,10 +242,11 @@ function burnProfile(L, tau) {
   return { R: L.init_dist - sg * s, Rd: -sg * sd, Y, Yd };
 }
 function burnDuration(L) {
+  if (L.spiral) return L.spiral.tn;
   const a = Math.abs(L.a), vp = L.v0 + a * L.t1;
   return L.pass ? L.t1 : L.t1 + L.coast + (a > 0 ? (vp - L.ve) / a : 0);
 }
-var burnFlip = (L) => L.pass ? null : L.t_start + L.t1;
+var burnFlip = (L) => L.pass || L.spiral ? null : L.t_start + L.t1;
 function burnAxis(L, tau = 0) {
   const bx = L.opos.x - L.tpos0.x - L.toff.x, by = L.opos.y - L.tpos0.y - L.toff.y;
   const n = Math.hypot(bx, by);
@@ -259,6 +262,17 @@ var carried = (L, t) => {
 };
 function burnState(L, t, target, body = target) {
   const tau = t - L.t_start;
+  const sv = L.spiral;
+  if (sv) {
+    const B2 = sv.body && body?.(sv.body, t) || carried(L, t);
+    const s = spiralState(sv, tau);
+    let px = s.x, py = s.y;
+    if (tau > sv.tn) {
+      px = px + s.vx * (tau - sv.tn);
+      py = py + s.vy * (tau - sv.tn);
+    }
+    return { pos: { x: B2.pos.x + px / AU_M, y: B2.pos.y + py / AU_M }, vel: { x: B2.vel.x + s.vx, y: B2.vel.y + s.vy } };
+  }
   const p = burnProfile(L, tau);
   const pl = L.polar, B = pl && pl.body ? body?.(pl.body, t) : null;
   if (pl && B) return polarState(pl, tau, p, B);
@@ -298,14 +312,64 @@ function polarSweep(pl, L) {
   const total = Math.max(Math.abs(pl.w0), Math.abs(pl.w1)) * pl.tn + vmax * pl.tn / pl.rbar + Math.abs(pl.dth);
   return Math.max(net, total);
 }
+function spiralState(sp, tau) {
+  const tc = Math.min(Math.max(tau, 0), sp.tn);
+  const { v0: v02, mu, at, ecc, drd, dw, tb, dir } = sp;
+  const v = v02 - at * tc;
+  const v2 = v * v;
+  const P = (v02 * v02 * v02 * v02 - v2 * v2) / (4 * at * mu);
+  const Pd = v2 * v / mu;
+  const Pdd = -3 * v2 * at / mu;
+  const rq = mu / v2;
+  const rqd = 2 * mu * at / (v2 * v);
+  const rqdd = 6 * mu * at * at / (v2 * v2);
+  let h4 = 0, hd = 0, hdd = 0;
+  if (tc < tb) {
+    const x = tc / tb, q = 1 - x;
+    h4 = tc * q * q;
+    hd = q * (1 - 3 * x);
+    hdd = (6 * x - 4) / tb;
+  }
+  const snp = Math.sin(P), csp = Math.cos(P);
+  const r = rq * (1 - ecc * snp) + drd * h4;
+  const rd = rqd * (1 - ecc * snp) - rq * ecc * csp * Pd + drd * hd;
+  const th = sp.th0 + dir * (P + 2 * ecc * (1 - csp)) + dw * h4;
+  const thd = dir * Pd * (1 + 2 * ecc * snp) + dw * hd;
+  const c = Math.cos(th), s = Math.sin(th);
+  let ax = 0, ay = 0;
+  if (tau >= 0 && tau < sp.tn) {
+    const rdd = rqdd * (1 - ecc * snp) - 2 * rqd * ecc * csp * Pd + rq * ecc * snp * Pd * Pd - rq * ecc * csp * Pdd + drd * hdd;
+    const thdd = dir * (Pdd * (1 + 2 * ecc * snp) + 2 * ecc * csp * Pd * Pd) + dw * hdd;
+    const ar = rdd - r * thd * thd + mu / (r * r);
+    const aw = r * thdd + 2 * rd * thd;
+    ax = ar * c - aw * s;
+    ay = ar * s + aw * c;
+  }
+  return { x: r * c, y: r * s, vx: rd * c - r * thd * s, vy: rd * s + r * thd * c, r, ax, ay };
+}
+function spiralPhase(sp, tau) {
+  const v = sp.v0 - sp.at * Math.min(Math.max(tau, 0), sp.tn), v02 = sp.v0;
+  return (v02 * v02 * v02 * v02 - v * v * v * v) / (4 * sp.at * sp.mu);
+}
+function spiralTau(sp, P) {
+  const v02 = sp.v0, v4 = v02 * v02 * v02 * v02 - 4 * sp.at * sp.mu * Math.min(Math.max(P, 0), spiralPhase(sp, sp.tn));
+  return Math.min(sp.tn, Math.max(0, (v02 - Math.sqrt(Math.sqrt(Math.max(v4, 0)))) / sp.at));
+}
+function spiralSweep(sp, tau = 0) {
+  return spiralPhase(sp, sp.tn) - spiralPhase(sp, tau) + 4 * Math.abs(sp.ecc) + Math.abs(sp.dw) * 4 * sp.tb / 27;
+}
+function spiralTimes(L, t0, t1, n) {
+  const sp = L.spiral, p0 = spiralPhase(sp, t0 - L.t_start), p1 = spiralPhase(sp, t1 - L.t_start);
+  const out = [];
+  for (let k = 0; k <= n; k++) out.push(k === 0 ? t0 : k === n ? t1 : L.t_start + spiralTau(sp, p0 + (p1 - p0) * k / n));
+  return out;
+}
 function sampleLeg(L, from, n, target) {
   const end = L.t_start + burnDuration(L);
   const t0 = Math.max(L.t_start, Math.min(from, end));
   const out = [];
-  for (let i = 0; i <= n; i++) {
-    const t = t0 + (end - t0) * i / n;
-    out.push({ t, pos: burnState(L, t, target).pos });
-  }
+  const ts = L.spiral ? spiralTimes(L, t0, end, n) : Array.from({ length: n + 1 }, (_, i) => t0 + (end - t0) * i / n);
+  for (const t of ts) out.push({ t, pos: burnState(L, t, target).pos });
   return out;
 }
 
@@ -344,6 +408,7 @@ function legOf(v) {
     toff: vec(v.toff) ?? v0,
     spin: num(v.spin),
     polar: polarOf(v.polar),
+    spiral: spiralOf(v.spiral),
     est: bool(v.est)
   };
 }
@@ -353,6 +418,13 @@ function polarOf(v) {
   const u = vec(v.u);
   if (!u) return null;
   return { body: ref(v.body), rs: num(v.rs), th0: num(v.th0), w0: num(v.w0), w1: num(v.w1), tn: num(v.tn), rbar: num(v.rbar), ax: num(v.ax), ay: num(v.ay), u, dth: num(v.dth), drho: num(v.drho), drd: num(v.drd) };
+}
+var SPIRAL_NUMS = ["rs", "th0", "dir", "v0", "mu", "at", "tn", "ecc", "drd", "dw", "tb"];
+function spiralOf(v) {
+  if (!isObj(v) || !ref(v.body) || SPIRAL_NUMS.some((k) => typeof v[k] !== "number" || !Number.isFinite(v[k]))) return null;
+  const sp = { body: ref(v.body), rs: num(v.rs), th0: num(v.th0), dir: num(v.dir), v0: num(v.v0), mu: num(v.mu), at: num(v.at), tn: num(v.tn), ecc: num(v.ecc), drd: num(v.drd), dw: num(v.dw), tb: num(v.tb), peak: num(v.peak) };
+  if (!(sp.dir !== 0 && sp.at > 0 && sp.v0 > 0 && sp.mu > 0 && sp.rs > 0 && sp.tn >= 0 && sp.v0 - sp.at * sp.tn > 0)) return null;
+  return sp;
 }
 var legsOf = (v) => Array.isArray(v) ? v.map(legOf).filter((l) => !!l) : [];
 function elementsOf(v) {
@@ -535,7 +607,7 @@ function frameExtent(cat, id, vessels = []) {
 }
 function frameOfVessel(cat, v) {
   if (!v.burning) return v.parent && cat.bodies.has(v.parent) ? v.parent : cat.rootId;
-  const tb = v.burn?.tbody || v.target, pb = v.burn?.polar?.body ?? "";
+  const tb = v.burn?.tbody || v.target, pb = v.burn?.polar?.body || v.burn?.spiral?.body || "";
   const tgt = cat.bodies.get(tb) ?? cat.stations.get(tb) ?? cat.bodies.get(pb);
   if (!tgt) return cat.rootId;
   const start = tgt.kind === "body" && hasFrame(cat, tgt.id) ? tgt.id : tgt.parent;
@@ -1304,11 +1376,16 @@ var MapView = class {
       const t0 = i === 0 ? Math.max(L.t_start, course.from) : L.t_start;
       const end = L.t_start + burnDuration(L);
       if (!(end > t0)) return;
-      const n = L.polar ? Math.min(1440, Math.max(N2, Math.ceil(polarSweep(L.polar, L) / 0.03))) : N2;
       const pts = [];
-      for (let k = 0; k <= n; k++) {
-        const at = t0 + (end - t0) * (1 - Math.cos(Math.PI * k / n)) / 2;
-        pts.push({ t: at, s: proj(rel(burnState(L, at, tgt).pos, at)) });
+      if (L.spiral) {
+        const n = spiralSamples(L.spiral, t0 - L.t_start);
+        for (const at of spiralTimes(L, t0, end, n)) pts.push({ t: at, s: proj(rel(burnState(L, at, tgt).pos, at)) });
+      } else {
+        const n = L.polar ? Math.min(1440, Math.max(N2, Math.ceil(polarSweep(L.polar, L) / 0.03))) : N2;
+        for (let k = 0; k <= n; k++) {
+          const at = t0 + (end - t0) * (1 - Math.cos(Math.PI * k / n)) / 2;
+          pts.push({ t: at, s: proj(rel(burnState(L, at, tgt).pos, at)) });
+        }
       }
       const stroke = (from, to, dash) => {
         const seg = pts.filter((q) => q.t >= from && q.t <= to);
@@ -1328,25 +1405,26 @@ var MapView = class {
       const fl = burnFlip(L);
       if (fl && fl > t0 && fl < end) {
         const a = proj(rel(burnState(L, fl - 1, tgt).pos, fl - 1)), b = proj(rel(burnState(L, fl + 1, tgt).pos, fl + 1));
-        const nx = -(b.y - a.y), ny = b.x - a.x, n2 = Math.hypot(nx, ny) || 1;
+        const nx = -(b.y - a.y), ny = b.x - a.x, n = Math.hypot(nx, ny) || 1;
         const m = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
         ctx.beginPath();
-        ctx.moveTo(m.x - 5 * nx / n2, m.y - 5 * ny / n2);
-        ctx.lineTo(m.x + 5 * nx / n2, m.y + 5 * ny / n2);
+        ctx.moveTo(m.x - 5 * nx / n, m.y - 5 * ny / n);
+        ctx.lineTo(m.x + 5 * nx / n, m.y + 5 * ny / n);
         ctx.stroke();
         if (fl > t) label(COPY.markFlip, m.x, m.y + 7, false, color, 3);
       }
       const last = i === course.legs.length - 1;
       const ep = pts.at(-1).s;
+      const mark = L.spiral ? COPY.markClear : COPY.markLimb;
       if (!last) {
         diamond(ctx, ep.x, ep.y, 3.5, color);
-        label(COPY.markLimb, ep.x, ep.y + 7, false, P.dim, 3);
+        label(mark, ep.x, ep.y + 7, false, P.dim, 3);
         return;
       }
       if (course.then) {
         const tg2 = tgt(course.then.id, course.then.t);
         diamond(ctx, ep.x, ep.y, 3.5, color);
-        label(COPY.markLimb, ep.x, ep.y + 7, false, P.dim, 3);
+        label(mark, ep.x, ep.y + 7, false, P.dim, 3);
         if (!tg2) return;
         const q = proj(rel(tg2.pos, course.then.t));
         ctx.setLineDash([2, 4]);
@@ -1372,6 +1450,12 @@ var MapView = class {
     ctx.restore();
   }
 };
+var SPIRAL_PER_TURN = 128;
+var SPIRAL_MAX = 2048;
+function spiralSamples(sp, tau = 0) {
+  const turns = spiralSweep(sp, tau) / TAU;
+  return Math.max(96, Math.min(SPIRAL_MAX, Math.ceil(turns * SPIRAL_PER_TURN)));
+}
 function courseOf(nav, me) {
   const uw = nav?.under_way;
   if (uw) {
@@ -1419,6 +1503,9 @@ function navName(t, nav) {
 
 // src/nav.ts
 import { h as h2 } from "@muclient/sdk";
+function routeText(route, leg) {
+  return leg?.spiral ? COPY.spiralOut(route) : COPY.via(route);
+}
 function targetRows(nav, cat, filter = "") {
   const seen = /* @__PURE__ */ new Set();
   const out = [];
@@ -1545,7 +1632,7 @@ var NavView = class {
         [COPY.progress, progress],
         [uw.pass ? COPY.passIn : COPY.eta, fmtDur(uw.eta)],
         [COPY.hBurn, fmtG(uw.g)],
-        ...uw.route ? [[COPY.route, COPY.via(uw.route)]] : [],
+        ...uw.route ? [[COPY.route, routeText(uw.route, uw.burn)]] : [],
         ...uw.replan ? [[COPY.replan, uw.replan]] : []
       ]));
       out.push(...this.lines(uw.warnings, "nv-warning"));
@@ -1572,7 +1659,7 @@ var NavView = class {
         if (Number.isFinite(p.pct)) rows.push([COPY.fuel, `${(p.pct * 100).toFixed(1)}%`, p.pct > 1 ? "t-alert" : p.pct > 0.5 ? "t-gold" : ""]);
         if (p.closing_kms !== null) rows.push([COPY.closing, fmtKms(p.closing_kms)]);
         if (p.vp_kms !== null) rows.push([COPY.passSpeed, fmtKms(p.vp_kms)]);
-        if (p.route) rows.push([COPY.route, COPY.via(p.route)]);
+        if (p.route) rows.push([COPY.route, routeText(p.route, p.legs[0] ?? null)]);
         out.push(this.kv(rows));
         out.push(...this.lines(p.errors, "nv-error"), ...this.lines(p.warnings, "nv-warning"));
         const acts = h2("div", { class: "acts" });
@@ -1931,6 +2018,8 @@ export {
   NAV,
   NAVCOMP_CSS,
   SETTINGS,
+  SPIRAL_MAX,
+  SPIRAL_PER_TURN,
   burnAxis,
   burnDuration,
   burnFlip,
@@ -1961,8 +2050,15 @@ export {
   polarSweep,
   posOf,
   projector,
+  routeText,
   sampleLeg,
   solveKepler,
+  spiralPhase,
+  spiralSamples,
+  spiralState,
+  spiralSweep,
+  spiralTau,
+  spiralTimes,
   tagOf,
   targetAt,
   targetRows,

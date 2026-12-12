@@ -21,8 +21,8 @@ export { COPY } from './copy';
 export { catalogOf, elementsOf, navOf, trafficOf, posOf, vesselPos, vesselState, targetAt, legOf, chainOf, frameExtent, frameOfVessel, tagOf, planOf } from './model';
 export * from './burn';
 export type { Catalog, Nav, Traffic, Body, Station, Site, Vessel, NavPlan, NavContact } from './model';
-export { projector, navName, courseOf } from './map';
-export { targetRows, clampG } from './nav';
+export { projector, navName, courseOf, spiralSamples, SPIRAL_PER_TURN, SPIRAL_MAX } from './map';
+export { targetRows, clampG, routeText } from './nav';
 export * from './orbit';
 
 const ID = 'navcomp';

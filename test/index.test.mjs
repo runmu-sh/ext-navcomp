@@ -145,8 +145,8 @@ test('burn: the ported profile matches $space:_burn_state on live legs (a 0.92 A
   for (const [name, b] of Object.entries(BURNS)) {
     const L = M.legOf(b.leg);
     assert.ok(L, `${name} parses`);
-    // (A polar leg's shared body is replayed from its own samples, bpos.)
-    const at = (id, t) => { const s = b.samples.reduce((m, x) => (Math.abs(x.t - t) < Math.abs(m.t - t) ? x : m)); const p = id === b.leg.polar?.body ? s.bpos : s.tpos; return Math.abs(s.t - t) < 1e-3 ? { pos: { x: p[0], y: p[1] }, vel: { x: 0, y: 0 } } : null; };
+    // (A polar leg's shared body, and a spiral's, is replayed from its own samples, bpos.)
+    const at = (id, t) => { const s = b.samples.reduce((m, x) => (Math.abs(x.t - t) < Math.abs(m.t - t) ? x : m)); const p = id === (b.leg.polar?.body ?? b.leg.spiral?.body) ? s.bpos : s.tpos; return Math.abs(s.t - t) < 1e-3 ? { pos: { x: p[0], y: p[1] }, vel: { x: 0, y: 0 } } : null; };
     for (const s of b.samples) {
       const st = M.burnState(L, s.t, at);
       const km = Math.hypot(st.pos.x - s.pos[0], st.pos.y - s.pos[1]) * M.AU_KM;
@@ -277,6 +277,135 @@ test('burn: a co-orbital rendezvous (polar) flies round the shared body exactly 
   assert.ok(Math.hypot(p.x - e.x - (s.pos[0] - s.bpos[0]), p.y - e.y - (s.pos[1] - s.bpos[1])) * M.AU_M < 10, 'traffic rides the polar leg');
   assert.equal(M.frameOfVessel(M.catalogOf({ ...SYSTEM, now: b.leg.t_start }), tr.vessels[0]), '4506');
   assert.equal(M.frameOfVessel(M.catalogOf({ ...SYSTEM, now: b.leg.t_start }), { ...tr.vessels[0], burn: { ...tr.vessels[0].burn, polar: null } }), '4503', 'without polar: the root');
+});
+
+test('burn: a spiral departure (spiral) climbs out round its body exactly as $space:_burn_state does', () => {
+  // Captured live by eval (read-only) from fx8's spiral burn in flight round Earth: the installed descriptor through
+  // $gmcp:_burn_wire, and the game's own _burn_state, world_state(Earth), _burn_accel and _spiral_state at 14 times.
+  const b = BURNS.SpiralLive, L = M.legOf(b.leg), sp = L.spiral;
+  assert.ok(sp, 'parses as a spiral'); assert.equal(sp.body, '4506'); assert.equal(sp.dir, 1); assert.equal(L.polar, null);
+  assert.equal(L.tbody, '4506', 'leg 1 rides the body it spirals round');
+  const at = (id, t) => { const s = b.samples.find((x) => Math.abs(x.t - t) < 1e-3); return s && id === '4506' ? { pos: { x: s.bpos[0], y: s.bpos[1] }, vel: { x: s.bvel[0], y: s.bvel[1] } } : null; };
+  let worst = [0, 0];
+  for (const s of b.samples) {
+    const tau = s.t - L.t_start, st = M.burnState(L, s.t, at);
+    const m = Math.hypot(st.pos.x - s.pos[0], st.pos.y - s.pos[1]) * M.AU_M, dv = Math.hypot(st.vel.x - s.vel[0], st.vel.y - s.vel[1]);
+    worst = [Math.max(worst[0], m), Math.max(worst[1], dv)];
+    assert.ok(m < 1 && dv < 1e-6, `SpiralLive at ${(tau / sp.tn).toFixed(3)} tn off by ${m} m, ${dv} m/s`);
+    // The relative state and the thrust, against _spiral_state and _burn_accel themselves.
+    const r = M.spiralState(sp, s.tau);
+    assert.ok(Math.hypot(r.x - s.rel[0], r.y - s.rel[1]) < 1e-6 && Math.hypot(r.vx - s.rel[2], r.vy - s.rel[3]) < 1e-9 && Math.abs(r.r - s.rel[4]) < 1e-6, `spiralState at ${s.tau}`);
+    assert.ok(Math.hypot(r.ax - s.acc[0], r.ay - s.acc[1]) < 1e-12, `thrust at ${s.tau}: ${r.ax},${r.ay} vs ${s.acc}`);
+  }
+  console.log(`# SpiralLive: worst ${worst[0].toExponential(2)} m, ${worst[1].toExponential(2)} m/s over ${b.samples.length} samples`);
+  // Ignition is the ship's own state (the sample at tau 0 is world_state at t_start); duration tn, no flip.
+  assert.equal(M.burnDuration(L), sp.tn); assert.equal(M.burnFlip(L), null);
+  // The drive never exceeds the dial, and the climb never dips under the start radius.
+  let peak = 0, low = Infinity;
+  for (let k = 0; k < 2000; k++) { const r = M.spiralState(sp, (sp.tn * k) / 2000); peak = Math.max(peak, Math.hypot(r.ax, r.ay) / L.a); low = Math.min(low, r.r); }
+  assert.ok(peak <= 1.005 && peak > 0.9, `peak thrust / dial ${peak}`);
+  assert.ok(low >= sp.rs - 1e-3, `lowest radius ${low} vs ${sp.rs}`);
+  // The hand-off is where the planner put it: Earth + toff at t_start + tn (where the plan's leg 2 starts).
+  const end = M.spiralState(sp, sp.tn);
+  assert.ok(Math.hypot(end.x - L.toff.x * M.AU_M, end.y - L.toff.y * M.AU_M) < 1, `hand-off ${end.x},${end.y} vs toff`);
+  // Without a resolver for Earth it carries Earth on from tpos0/tvel0 (the curve, not a straight leg).
+  const mid = b.samples[6], cs = M.burnState(L, mid.t);
+  const k = (mid.t - L.t_start) / M.AU_M, ex = L.tpos0.x + L.tvel0.x * k, ey = L.tpos0.y + L.tvel0.y * k;
+  assert.ok(Math.abs(Math.hypot(cs.pos.x - ex, cs.pos.y - ey) * M.AU_M - mid.rel[4]) < 1, 'carried Earth: same radius');
+  // With the catalog's own Earth the ship keeps the game's offset from Earth.
+  const c = M.catalogOf(SYSTEM), live = M.targetAt(c, null, c.now);
+  for (const s of b.samples) {
+    const st = M.burnState(L, s.t, live), e = live('4506', s.t);
+    assert.ok(Math.hypot(st.pos.x - e.pos.x - (s.pos[0] - s.bpos[0]), st.pos.y - e.pos.y - (s.pos[1] - s.bpos[1])) * M.AU_M < 1, 'relative to the catalog Earth');
+  }
+  // A burning ship in traffic flies it, in Earth's frame.
+  const tr = M.trafficOf({ ...TRAFFIC, vessels: [{ ...TRAFFIC.vessels[0], burning: 1, o: null, parent: null, pos: b.leg.opos, burn: b.leg }] });
+  const p = M.vesselPos(c, tr.vessels[0], mid.t, TRAFFIC.now, undefined, tr), e = M.posOf(c, c.bodies.get('4506'), mid.t);
+  assert.ok(Math.hypot(p.x - e.x - mid.rel[0] / M.AU_M, p.y - e.y - mid.rel[1] / M.AU_M) * M.AU_M < 1, 'traffic rides the spiral');
+  assert.equal(M.frameOfVessel(M.catalogOf({ ...SYSTEM, now: b.leg.t_start }), tr.vessels[0]), '4506');
+  // Old servers and every other leg: no spiral (0 or missing); a broken map is ignored (the straight leg is drawn).
+  const { spiral, ...old } = b.leg; void spiral;
+  assert.equal(M.legOf(old).spiral, null);
+  assert.equal(M.legOf({ ...old, spiral: 0 }).spiral, null);
+  for (const bad of [{ body: '' }, { at: 0 }, { mu: -1 }, { dir: 0 }, { tn: 1e9 }, { ecc: 'x' }]) assert.equal(M.legOf({ ...old, spiral: { ...b.leg.spiral, ...bad } }).spiral, null, JSON.stringify(bad));
+  const { peak: pk, ...noPeak } = b.leg.spiral; void pk;
+  assert.ok(M.legOf({ ...old, spiral: noPeak }).spiral, 'peak is informational');
+  for (const n of ['Polar', 'KMER', 'OrbitHigh']) assert.equal(M.legOf(BURNS[n].leg).spiral, null);
+});
+
+/** A synthetic spiral out of a 250 km Earth orbit at `g` G (real frame at rate 2), handed off at Battin's escape condition, as #4578:_spiral_leg sizes it. */
+function synthSpiral(g, k = 1.8) {
+  const mu = 3.986004418e14 * 4, rs = 6628140, v0 = Math.sqrt(mu / rs), a = g * 9.80665 * 4, at = a / k;
+  const ve = Math.pow((2 * at * mu) / 0.45, 0.25), tn = (v0 - ve) / at;
+  return { a, sp: { body: '4506', rs, th0: 0.3, dir: 1, v0, mu, at, tn, ecc: (2 * at * mu) / v0 ** 4, drd: 0, dw: 0, tb: 0.5 * rs / v0, peak: 0.95 } };
+}
+
+test('map: a slow spiral of many turns is sampled in even steps of angle, bounded a turn and in all, and draws smoothly', () => {
+  for (const g of [0.01, 0.02, 0.04, 0.1]) {
+    const { a, sp } = synthSpiral(g);
+    const L = M.legOf({ tbody: '4506', opos: [0, 1], tpos0: [0, 1], tvel0: [0, 0], t_start: 1e9, init_dist: 0, stop_m: 0, t1: sp.tn, coast: 0, a, v0: 0, vl: 0, ve: 0, toff: [0, 0], spiral: sp });
+    assert.ok(L.spiral, `${g} G parses`);
+    const turns = M.spiralSweep(sp) / (2 * Math.PI), n = M.spiralSamples(sp);
+    assert.ok(n <= M.SPIRAL_MAX && n >= 96 && n >= Math.min(M.SPIRAL_MAX, turns * M.SPIRAL_PER_TURN), `${g} G: ${n} samples for ${turns.toFixed(1)} turns`);
+    const Bf = () => ({ pos: { x: 0, y: 1 }, vel: { x: 0, y: 0 } });
+    const pts = M.spiralTimes(L, L.t_start, L.t_start + sp.tn, n).map((t) => ({ t, s: M.spiralState(sp, t - L.t_start) }));
+    assert.equal(pts[0].t, L.t_start); assert.equal(pts.at(-1).t, L.t_start + sp.tn);
+    // Each step: at most ~3° round Earth, and the chord's midpoint within 0.1% of the radius of the true curve there.
+    let maxStep = 0, maxSag = 0;
+    for (let i = 1; i < pts.length; i++) {
+      const p = pts[i - 1], q = pts[i];
+      assert.ok(q.t >= p.t, 'times increase');
+      let d = Math.atan2(q.s.y, q.s.x) - Math.atan2(p.s.y, p.s.x); d = ((d % (2 * Math.PI)) + 3 * Math.PI) % (2 * Math.PI) - Math.PI;
+      maxStep = Math.max(maxStep, Math.abs(d));
+      const m = M.spiralState(sp, (p.t + q.t) / 2 - L.t_start);
+      maxSag = Math.max(maxSag, Math.hypot((p.s.x + q.s.x) / 2 - m.x, (p.s.y + q.s.y) / 2 - m.y) / m.r);
+    }
+    assert.ok(maxStep < 0.06 && maxSag < 1e-3, `${g} G: ${turns.toFixed(1)} turns, ${n} samples, step ${(maxStep * 180 / Math.PI).toFixed(2)}°, sag ${maxSag.toExponential(1)}`);
+    // burnState agrees with the relative state on the body, and sampleLeg follows the same times.
+    const sl = M.sampleLeg(L, L.t_start, 8, Bf);
+    for (const x of sl) { const r = M.spiralState(sp, x.t - L.t_start); assert.ok(Math.hypot(x.pos.x - r.x / M.AU_M, x.pos.y - 1 - r.y / M.AU_M) * M.AU_M < 1e-3); }
+    console.log(`# spiral ${g} G: ${turns.toFixed(1)} turns, ${n} samples, step ≤ ${(maxStep * 180 / Math.PI).toFixed(2)}°, sag ≤ ${maxSag.toExponential(1)} r`);
+  }
+  // A spiral so slow it would need more is capped at SPIRAL_MAX; one already flown in part gets fewer.
+  const { sp } = synthSpiral(0.002);
+  assert.equal(M.spiralSamples(sp), M.SPIRAL_MAX);
+  const s1 = synthSpiral(0.04).sp;
+  assert.ok(M.spiralSamples(s1, s1.tn * 0.9) < M.spiralSamples(s1));
+  // spiralTau inverts spiralPhase.
+  for (const f of [0, 0.1, 0.5, 0.99, 1]) { const tau = s1.tn * f; assert.ok(Math.abs(M.spiralTau(s1, M.spiralPhase(s1, tau)) - tau) < 1e-6 * s1.tn); }
+});
+
+test('course: a spiral route draws leg 1 to the hand-off and the estimated leg 2 on from there; the Route row says "spiral out from Earth"', () => {
+  const b = BURNS.SpiralLive, sp = b.leg.spiral;
+  const th = b.leg.t_start + sp.tn, B = b.samples.find((s) => Math.abs(s.t - th) < 1e-3);
+  // Leg 2 as $gmcp:_route_leg2 sends it: opos = Earth(t_h) + leg-1 toff, est.
+  const L2 = { ...BURNS.Luna.leg, t_start: th, opos: [B.bpos[0] + b.leg.toff[0], B.bpos[1] + b.leg.toff[1]], est: true };
+  const plan = M.navOf({ ...NAV, plan: { ...PLAN_KMER, route: 'Earth', legs: [b.leg, L2] } });
+  const c = M.courseOf(plan, null);
+  assert.equal(c.legs.length, 2); assert.ok(c.legs[0].spiral); assert.equal(c.legs[1].spiral, null); assert.equal(c.legs[1].est, true);
+  // Leg 1 ends where leg 2 starts (Earth replayed at t_h).
+  const at = (id, t) => (Math.abs(t - th) < 1e-3 && id === '4506' ? { pos: { x: B.bpos[0], y: B.bpos[1] }, vel: { x: B.bvel[0], y: B.bvel[1] } } : null);
+  const e1 = M.burnState(c.legs[0], c.legs[0].t_start + M.burnDuration(c.legs[0]), at).pos;
+  assert.ok(Math.hypot(e1.x - c.legs[1].opos.x, e1.y - c.legs[1].opos.y) * M.AU_M < 1, 'leg 1 hands off at leg 2\'s start');
+  assert.equal(M.routeText(plan.plan.route, plan.plan.legs[0]), 'spiral out from Earth');
+  assert.equal(M.routeText('Earth', M.legOf(BURNS.Luna.leg)), 'via Earth', 'a limb route as before');
+  // Under way on leg 1 the whole trip's arrival is marked at t_final.
+  const uw = M.navOf({ ...NAV, plan: 0, under_way: { target: { id: '4855', name: 'Gateway' }, phase: 'accel', frac: 0.1, eta: 1, g: 0.07, route: 'Earth', burn: b.leg, leg: 1, t_final: 1797103772.5 } });
+  const u = M.courseOf(uw, null);
+  assert.ok(u.legs[0].spiral); assert.deepEqual(u.then, { id: '4855', t: 1797103772.5 });
+});
+
+test('nav panel: a spiral departure reads "Route spiral out from Earth" in the plan and under way', async () => {
+  const { host, mount } = await setup();
+  const b = BURNS.SpiralLive;
+  host.gmcp('s1', 'Ship.Nav', { ...NAV, plan: { ...PLAN_KMER, route: 'Earth', legs: [b.leg] } });
+  const n = mount('navcomp.nav');
+  assert.match(n.el.textContent, /spiral out from Earth/);
+  host.gmcp('s1', 'Ship.Nav', { ...NAV, orbit: { course: 'BURNING' }, plan: 0, under_way: { target: { id: '4855', name: 'Gateway' }, maneuver: 'COURSE to Gateway', phase: 'accel', label: 'Accelerating under thrust', frac: 0.1, eta: 9000, g: 0.07, pass: 0, route: 'Earth', replan: '', warnings: [], burn: b.leg, leg: 1, t_final: 1797103772.5 } });
+  assert.match(n.el.textContent, /spiral out from Earth/);
+  host.gmcp('s1', 'Ship.Nav', { ...NAV, orbit: { course: 'BURNING' }, plan: 0, under_way: { target: { id: '4855', name: 'Gateway' }, maneuver: 'COURSE to Gateway', phase: 'accel', label: 'Accelerating under thrust', frac: 0.5, eta: 9000, g: 0.07, pass: 0, route: 'Earth', replan: '', warnings: [], burn: BURNS.Luna.leg, leg: 2, t_final: 1797103772.5 } });
+  assert.match(n.el.textContent, /via Earth/); assert.doesNotMatch(n.el.textContent, /spiral out/);
+  assert.equal(host.errors.length, 0);
 });
 
 test('burn: Ship.Nav carries plan.legs and under_way.burn; a burning ship in traffic flies its leg', () => {

@@ -18,6 +18,12 @@
  *   the (radius, arc at rbar) plane along polar.u to the aim (ax, ay); smoothstep/Hermite terms take up the last
  *   residuals dth, drho, drd, so the ship arrives on the target, matched. Position = B(t) + ρ·(cos θ, sin θ).
  *
+ *   A spiral departure (Torchship 2026-12-12, #4578:_spiral_leg) carries `spiral`: leg 1 of a two-leg route that
+ *   climbs out of the orbit round body B under low, roughly prograde thrust (an Edelbaum quasi-circular spiral plus a
+ *   constant-amplitude epicycle, so ignition is continuous from the orbit), for `tn` s, then hands off near escape to
+ *   an ordinary leg 2 (the route's second leg, re-solved by the game at the hand-off). It has no profile: the leg's
+ *   t1/coast/a only describe it loosely (t1 = tn, a = the dialled accel), its duration is `spiral.tn` and it has no flip.
+ *
  * A leg is what Ship.Nav (`under_way.burn`, `plan.legs[]`) and Space.Traffic (`vessels[].burn`) carry: the
  * #4709:_burn_desc keys. Times are real unix seconds (ftime), lengths m, speeds m per real s, accel m per real s².
  */
@@ -37,6 +43,8 @@ export interface BurnLeg {
   spin: number;
   /** A co-orbital rendezvous flown round a shared body ($space:_burn_state's polar branch); null: a straight leg. */
   polar: PolarMap | null;
+  /** A spiral departure round its body ($space:_burn_state's spiral branch, taken first); null: anything else. */
+  spiral: SpiralMap | null;
   /** A plan's later leg: an estimate the game re-solves at the handoff. */
   est: boolean;
 }
@@ -50,6 +58,19 @@ export interface BurnLeg {
 export interface PolarMap {
   body: string; rs: number; th0: number; w0: number; w1: number; tn: number; rbar: number;
   ax: number; ay: number; u: Vec; dth: number; drho: number; drd: number;
+}
+
+/**
+ * The `spiral` map of a spiral departure (#4578:_spiral_leg, sent by $gmcp:_burn_wire), all in body B's
+ * non-rotating frame and on the real clock: `body` = B's id; rs m (start radius), th0 rad (start angle), dir ±1 (the
+ * orbit sense), v0 m per real s (circular speed at rs), mu m³ per real s² (μ(B)·rate²), at m per real s² (the
+ * along-track level), tn real s (the hand-off is at t_start + tn), ecc (2·at·μ/v0⁴, the epicycle), drd m per real s and
+ * dw rad per real s (the start residuals of a not-quite-circular orbit), tb real s (their blend-out time, 0.5·rs/v0),
+ * peak (the largest thrust / dialled accel the planner sampled; informational).
+ */
+export interface SpiralMap {
+  body: string; rs: number; th0: number; dir: number; v0: number; mu: number; at: number; tn: number;
+  ecc: number; drd: number; dw: number; tb: number; peak: number;
 }
 
 /** The 1D profile at τ s after ignition: range R from the aim along u, its rate, side offset Y along w, its rate. */
@@ -74,14 +95,19 @@ export function burnProfile(L: BurnLeg, tau: number): { R: number; Rd: number; Y
   return { R: L.init_dist - sg * s, Rd: -sg * sd, Y, Yd };
 }
 
-/** Seconds from ignition to arrival at the aim (the end of the brake; a pass: the end of the thrust). A polar leg's is its `tn`. */
+/**
+ * Seconds from ignition to arrival at the aim (the end of the brake; a pass: the end of the thrust). A polar leg's is its
+ * `tn` (the profile ends there too). A spiral's is `spiral.tn`, the hand-off: its synthetic profile (t1 = tn, a = the
+ * dial, v0 = ve = 0) would read as accelerate for tn and brake for tn more, which the game never flies.
+ */
 export function burnDuration(L: BurnLeg): number {
+  if (L.spiral) return L.spiral.tn;
   const a = Math.abs(L.a), vp = L.v0 + a * L.t1;
   return L.pass ? L.t1 : L.t1 + L.coast + (a > 0 ? (vp - L.ve) / a : 0);
 }
 
-/** The real time of the flip (the end of the acceleration); a pass has none. */
-export const burnFlip = (L: BurnLeg): number | null => (L.pass ? null : L.t_start + L.t1);
+/** The real time of the flip (the end of the acceleration); a pass has none, nor has a spiral (#4709:_tick: no flip beats). */
+export const burnFlip = (L: BurnLeg): number | null => (L.pass || L.spiral ? null : L.t_start + L.t1);
 
 /** Unit launch offset u of a leg from its aim point τ s after ignition ($space:_burn_axis): fixed, or turned by spin·τ. */
 export function burnAxis(L: BurnLeg, tau = 0): Vec {
@@ -105,6 +131,16 @@ const carried = (L: BurnLeg, t: number) => { const k = (t - L.t_start) / AU_M; r
  */
 export function burnState(L: BurnLeg, t: number, target?: TargetAt, body: TargetAt | undefined = target): { pos: Vec; vel: Vec } {
   const tau = t - L.t_start;
+  // A spiral departure first, as in the game. Its body is the leg's tbody, and tpos0/tvel0 are the body at ignition: one
+  // the map cannot place is carried on from there (the game always can; this keeps the curve, not a straight leg).
+  const sv = L.spiral;
+  if (sv) {
+    const B = (sv.body && body?.(sv.body, t)) || carried(L, t);
+    const s = spiralState(sv, tau);
+    let px = s.x, py = s.y;
+    if (tau > sv.tn) { px = px + s.vx * (tau - sv.tn); py = py + s.vy * (tau - sv.tn); }
+    return { pos: { x: B.pos.x + px / AU_M, y: B.pos.y + py / AU_M }, vel: { x: B.vel.x + s.vx, y: B.vel.y + s.vy } };
+  }
   const p = burnProfile(L, tau);
   const pl = L.polar, B = pl && pl.body ? body?.(pl.body, t) : null;
   if (pl && B) return polarState(pl, tau, p, B);
@@ -155,11 +191,86 @@ export function polarSweep(pl: PolarMap, L?: BurnLeg): number {
   return Math.max(net, total);
 }
 
-/** Positions along a leg at `n` + 1 evenly spaced times from `from` (clamped to the leg) to its arrival. */
+/**
+ * $space:_spiral_state, line for line: a spiral departure τ s after ignition relative to its body, m and m per real s;
+ * {ax, ay} the THRUST (m per real s², the exact second derivative plus μ·r/r³: B's gravity is not thrust), 0 outside
+ * 0 ≤ τ < tn. τ is clamped to [0, tn] (callers coast on past tn). Felt G = |(ax, ay)| / rate² / 9.80665.
+ */
+export function spiralState(sp: SpiralMap, tau: number): { x: number; y: number; vx: number; vy: number; r: number; ax: number; ay: number } {
+  const tc = Math.min(Math.max(tau, 0), sp.tn);
+  const { v0, mu, at, ecc, drd, dw, tb, dir } = sp;
+  const v = v0 - at * tc;
+  const v2 = v * v;
+  const P = (v0 * v0 * v0 * v0 - v2 * v2) / (4.0 * at * mu);
+  const Pd = (v2 * v) / mu;
+  const Pdd = (-3.0 * v2 * at) / mu;
+  const rq = mu / v2;
+  const rqd = (2.0 * mu * at) / (v2 * v);
+  const rqdd = (6.0 * mu * at * at) / (v2 * v2);
+  let h = 0, hd = 0, hdd = 0;
+  if (tc < tb) {
+    const x = tc / tb, q = 1.0 - x;
+    h = tc * q * q;
+    hd = q * (1.0 - 3.0 * x);
+    hdd = (6.0 * x - 4.0) / tb;
+  }
+  const snp = Math.sin(P), csp = Math.cos(P);
+  const r = rq * (1.0 - ecc * snp) + drd * h;
+  const rd = rqd * (1.0 - ecc * snp) - rq * ecc * csp * Pd + drd * hd;
+  const th = sp.th0 + dir * (P + 2.0 * ecc * (1.0 - csp)) + dw * h;
+  const thd = dir * Pd * (1.0 + 2.0 * ecc * snp) + dw * hd;
+  const c = Math.cos(th), s = Math.sin(th);
+  let ax = 0, ay = 0;
+  if (tau >= 0.0 && tau < sp.tn) {
+    const rdd = rqdd * (1.0 - ecc * snp) - 2.0 * rqd * ecc * csp * Pd + rq * ecc * snp * Pd * Pd - rq * ecc * csp * Pdd + drd * hdd;
+    const thdd = dir * (Pdd * (1.0 + 2.0 * ecc * snp) + 2.0 * ecc * csp * Pd * Pd) + dw * hdd;
+    const ar = rdd - r * thd * thd + mu / (r * r);
+    const aw = r * thdd + 2.0 * rd * thd;
+    ax = ar * c - aw * s;
+    ay = ar * s + aw * c;
+  }
+  return { x: r * c, y: r * s, vx: rd * c - r * thd * s, vy: rd * s + r * thd * c, r, ax, ay };
+}
+
+/** The spiral's phase P (rad, the quasi-circular angle turned) τ s after ignition, τ clamped to [0, tn]. */
+export function spiralPhase(sp: SpiralMap, tau: number): number {
+  const v = sp.v0 - sp.at * Math.min(Math.max(tau, 0), sp.tn), v0 = sp.v0;
+  return (v0 * v0 * v0 * v0 - v * v * v * v) / (4 * sp.at * sp.mu);
+}
+
+/** τ (real s) at which the spiral's phase reaches P: the inverse of spiralPhase (P clamped to the leg). */
+export function spiralTau(sp: SpiralMap, P: number): number {
+  const v0 = sp.v0, v4 = v0 * v0 * v0 * v0 - 4 * sp.at * sp.mu * Math.min(Math.max(P, 0), spiralPhase(sp, sp.tn));
+  return Math.min(sp.tn, Math.max(0, (v0 - Math.sqrt(Math.sqrt(Math.max(v4, 0)))) / sp.at));
+}
+
+/**
+ * The angle (rad) a spiral turns round its body from τ (default ignition) to the hand-off, for sampling: the phase turned
+ * plus a bound on the epicycle (≤ 4·ecc) and the start-residual blend (|dw|·max h = |dw|·4·tb/27). The angle only grows
+ * (ecc < ½), so this is the whole turning.
+ */
+export function spiralSweep(sp: SpiralMap, tau = 0): number {
+  return spiralPhase(sp, sp.tn) - spiralPhase(sp, tau) + 4 * Math.abs(sp.ecc) + (Math.abs(sp.dw) * 4 * sp.tb) / 27;
+}
+
+/**
+ * The real times to sample a spiral at from `t0` to `t1`: even steps of its phase (so of the angle round the body; the
+ * ship turns fastest at ignition and slows as it climbs), `n` + 1 of them, the ends exact.
+ */
+export function spiralTimes(L: BurnLeg & { spiral: SpiralMap }, t0: number, t1: number, n: number): number[] {
+  const sp = L.spiral, p0 = spiralPhase(sp, t0 - L.t_start), p1 = spiralPhase(sp, t1 - L.t_start);
+  const out: number[] = [];
+  for (let k = 0; k <= n; k++) out.push(k === 0 ? t0 : k === n ? t1 : L.t_start + spiralTau(sp, p0 + ((p1 - p0) * k) / n));
+  return out;
+}
+
+/** Positions along a leg at `n` + 1 evenly spaced times (a spiral: evenly spaced angles) from `from` (clamped to the leg) to its arrival. */
 export function sampleLeg(L: BurnLeg, from: number, n: number, target?: TargetAt): { t: number; pos: Vec }[] {
   const end = L.t_start + burnDuration(L);
   const t0 = Math.max(L.t_start, Math.min(from, end));
   const out: { t: number; pos: Vec }[] = [];
-  for (let i = 0; i <= n; i++) { const t = t0 + ((end - t0) * i) / n; out.push({ t, pos: burnState(L, t, target).pos }); }
+  // A spiral in even steps of its angle round the body; anything else in even steps of time.
+  const ts = L.spiral ? spiralTimes(L as BurnLeg & { spiral: SpiralMap }, t0, end, n) : Array.from({ length: n + 1 }, (_, i) => t0 + ((end - t0) * i) / n);
+  for (const t of ts) out.push({ t, pos: burnState(L, t, target).pos });
   return out;
 }

@@ -7,7 +7,7 @@
  *   Ship.Nav       the console readout (=status / =nav as data) while seated; `{active: false}` otherwise.
  */
 import { AU_M, localPos, type Elements, type Vec } from './orbit';
-import { burnState, type BurnLeg, type PolarMap, type TargetAt } from './burn';
+import { burnState, type BurnLeg, type PolarMap, type SpiralMap, type TargetAt } from './burn';
 
 export type BodyType = 'star' | 'planet' | 'moon' | 'belt';
 export interface Influence { factions: string[]; r: number }
@@ -62,7 +62,7 @@ export function legOf(v: unknown): BurnLeg | null {
   return {
     tbody: ref(v.tbody), opos, tpos0, tvel0: vec(v.tvel0) ?? v0, t_start: v.t_start, init_dist: v.init_dist, stop_m: num(v.stop_m),
     t1: num(v.t1), coast: num(v.coast), a: v.a, v0: num(v.v0), vl: num(v.vl), ve: num(v.ve), pass: bool(v.pass), inertial: bool(v.inertial),
-    toff: vec(v.toff) ?? v0, spin: num(v.spin), polar: polarOf(v.polar), est: bool(v.est),
+    toff: vec(v.toff) ?? v0, spin: num(v.spin), polar: polarOf(v.polar), spiral: spiralOf(v.spiral), est: bool(v.est),
   };
 }
 const POLAR_NUMS = ['rs', 'th0', 'w0', 'w1', 'tn', 'rbar', 'ax', 'ay', 'dth', 'drho'] as const;
@@ -72,6 +72,18 @@ function polarOf(v: unknown): PolarMap | null {
   const u = vec(v.u);
   if (!u) return null;
   return { body: ref(v.body), rs: num(v.rs), th0: num(v.th0), w0: num(v.w0), w1: num(v.w1), tn: num(v.tn), rbar: num(v.rbar), ax: num(v.ax), ay: num(v.ay), u, dth: num(v.dth), drho: num(v.drho), drd: num(v.drd) };
+}
+const SPIRAL_NUMS = ['rs', 'th0', 'dir', 'v0', 'mu', 'at', 'tn', 'ecc', 'drd', 'dw', 'tb'] as const;
+/**
+ * A leg's `spiral` map (spiral departure); null for 0, a missing key, or a map without its body or numbers, or one the
+ * formulas cannot fly (at, v0, mu, rs must be positive, dir non-zero, tn not negative, and the speed v0 − at·tn must stay above 0).
+ * `peak` is informational and optional.
+ */
+function spiralOf(v: unknown): SpiralMap | null {
+  if (!isObj(v) || !ref(v.body) || SPIRAL_NUMS.some((k) => typeof v[k] !== 'number' || !Number.isFinite(v[k]))) return null;
+  const sp: SpiralMap = { body: ref(v.body), rs: num(v.rs), th0: num(v.th0), dir: num(v.dir), v0: num(v.v0), mu: num(v.mu), at: num(v.at), tn: num(v.tn), ecc: num(v.ecc), drd: num(v.drd), dw: num(v.dw), tb: num(v.tb), peak: num(v.peak) };
+  if (!(sp.dir !== 0 && sp.at > 0 && sp.v0 > 0 && sp.mu > 0 && sp.rs > 0 && sp.tn >= 0 && sp.v0 - sp.at * sp.tn > 0)) return null;
+  return sp;
 }
 const legsOf = (v: unknown) => (Array.isArray(v) ? v.map(legOf).filter((l): l is BurnLeg => !!l) : []);
 
@@ -264,7 +276,7 @@ export function frameExtent(cat: Catalog, id: string, vessels: Vessel[] = []): n
  */
 export function frameOfVessel(cat: Catalog, v: Vessel): string {
   if (!v.burning) return v.parent && cat.bodies.has(v.parent) ? v.parent : cat.rootId;
-  const tb = v.burn?.tbody || v.target, pb = v.burn?.polar?.body ?? '';
+  const tb = v.burn?.tbody || v.target, pb = v.burn?.polar?.body || v.burn?.spiral?.body || '';
   // A co-orbital (polar) leg chasing a ship goes round the body they share: show it in that body's frame.
   const tgt = cat.bodies.get(tb) ?? cat.stations.get(tb) ?? cat.bodies.get(pb);
   if (!tgt) return cat.rootId;
