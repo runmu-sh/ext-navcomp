@@ -30,6 +30,8 @@ const TRAFFIC = fx('traffic.json');
 const NAV = fx('nav.json');
 const PLAN_MARS = fx('plan-mars.json');
 const PLAN_KMER = fx('plan-kmer.json');
+// Earth's μ on the real clock (μ·rate², Space.System mu × rate²): what a spin (orbit-change) leg turns by.
+const EARTH_MU = 398600441800000 * 2 * 2;
 const PILOT_SYSTEM = { ...SYSTEM, admin: 0 };
 const PILOT_TRAFFIC = { ...TRAFFIC, admin: 0, vessels: [{ ...TRAFFIC.vessels[0], self: 1 }, TRAFFIC.vessels[1]] };
 
@@ -146,7 +148,7 @@ test('burn: the ported profile matches $space:_burn_state on live legs (a 0.92 A
     const L = M.legOf(b.leg);
     assert.ok(L, `${name} parses`);
     // (A polar leg's shared body, and a spiral's, is replayed from its own samples, bpos.)
-    const at = (id, t) => { const s = b.samples.reduce((m, x) => (Math.abs(x.t - t) < Math.abs(m.t - t) ? x : m)); const p = id === (b.leg.polar?.body ?? b.leg.spiral?.body) ? s.bpos : s.tpos; return Math.abs(s.t - t) < 1e-3 ? { pos: { x: p[0], y: p[1] }, vel: { x: 0, y: 0 } } : null; };
+    const at = (id, t) => { const s = b.samples.reduce((m, x) => (Math.abs(x.t - t) < Math.abs(m.t - t) ? x : m)); const p = id === (b.leg.polar?.body ?? b.leg.spiral?.body) ? s.bpos : (s.tpos ?? s.bpos); return Math.abs(s.t - t) < 1e-3 ? { pos: { x: p[0], y: p[1] }, vel: { x: 0, y: 0 }, ...(id === '4506' ? { mu: EARTH_MU } : {}) } : null; };
     for (const s of b.samples) {
       const st = M.burnState(L, s.t, at);
       const km = Math.hypot(st.pos.x - s.pos[0], st.pos.y - s.pos[1]) * M.AU_KM;
@@ -177,10 +179,11 @@ test('burn: the ported profile matches $space:_burn_state on live legs (a 0.92 A
 });
 
 test('burn: an orbit change round the body already orbited turns with the orbit (spin), as $space:_burn_state does', () => {
+  // Re-captured 2026-12-12 after round 4 B1 (#4394:_spin_path): the same descriptor through the live _burn_state.
   const b = BURNS.OrbitHigh;
   const L = M.legOf(b.leg);
   assert.equal(L.spin, 0.00125);
-  const at = (id, t) => { const s = b.samples.find((x) => Math.abs(x.t - t) < 1e-3); return s ? { pos: { x: s.tpos[0], y: s.tpos[1] }, vel: { x: s.tvel[0], y: s.tvel[1] } } : null; };
+  const at = (id, t) => { const s = b.samples.find((x) => Math.abs(x.t - t) < 1e-3); return s ? { pos: { x: s.tpos[0], y: s.tpos[1] }, vel: { x: s.tvel[0], y: s.tvel[1] }, mu: EARTH_MU } : null; };
   for (const s of b.samples) {
     const st = M.burnState(L, s.t, at);
     const km = Math.hypot(st.pos.x - s.pos[0], st.pos.y - s.pos[1]) * M.AU_KM;
@@ -188,12 +191,49 @@ test('burn: an orbit change round the body already orbited turns with the orbit 
     const dv = Math.hypot(st.vel.x - s.vel[0], st.vel.y - s.vel[1]);
     assert.ok(dv < 0.01, `velocity at +${(s.t - L.t_start).toFixed(0)}s off by ${dv} m/s`);
   }
-  // Without the turn the ship would freeze its bearing over Earth: at arrival it is ~79° (≈13,700 km) from where it really is.
+  // Without the turn the ship would freeze its bearing over Earth: at arrival it is far from where it really is.
   const end = b.samples.at(-1), still = M.burnState({ ...L, spin: 0 }, end.t, at);
   assert.ok(Math.hypot(still.pos.x - end.pos[0], still.pos.y - end.pos[1]) * M.AU_KM > 10000, 'a fixed axis is far off');
+  // A map that cannot give Earth's μ falls back to the old constant-rate turn: still round Earth, not frozen.
+  const noMu = (id, t) => { const r = at(id, t); return r && { pos: r.pos, vel: r.vel }; };
+  const rate = M.burnState(L, end.t, noMu);
+  assert.ok(Math.hypot(rate.pos.x - end.pos[0], rate.pos.y - end.pos[1]) * M.AU_KM < Math.hypot(still.pos.x - end.pos[0], still.pos.y - end.pos[1]) * M.AU_KM);
   // Legs from an older server have no spin key: a fixed axis.
   const { spin, ...old } = b.leg; void spin;
   assert.equal(M.legOf(old).spin, 0);
+});
+
+test('burn: a live orbit change (SpinLive, fx12 3,600 -> 250 km at 0.1 G) flies $space:_spin_path exactly, continuous at both ends', () => {
+  // Built by eval, read-only (nothing flown): nav_plan -> #4709:_state_from_plan -> _burn_desc -> $gmcp:_burn_wire, then
+  // the game's own _burn_state, world_state(Earth) and _spin_path at 14 times from before ignition to past arrival.
+  const b = BURNS.SpinLive, L = M.legOf(b.leg);
+  assert.ok(L.spin > 0); assert.equal(L.polar, null); assert.equal(L.spiral, null); assert.equal(L.tbody, '4506');
+  const at = (id, t) => { const s = b.samples.find((x) => Math.abs(x.t - t) < 1e-3); return s && id === '4506' ? { pos: { x: s.bpos[0], y: s.bpos[1] }, vel: { x: s.bvel[0], y: s.bvel[1] }, mu: EARTH_MU } : null; };
+  assert.ok(b.samples.length >= 8 && b.samples[0].tau < 0 && b.samples.at(-1).tau > b.tf);
+  let worst = [0, 0];
+  for (const s of b.samples) {
+    const st = M.burnState(L, s.t, at);
+    const m = Math.hypot(st.pos.x - s.pos[0], st.pos.y - s.pos[1]) * M.AU_M, dv = Math.hypot(st.vel.x - s.vel[0], st.vel.y - s.vel[1]);
+    worst = [Math.max(worst[0], m), Math.max(worst[1], dv)];
+    assert.ok(m < 1 && dv < 1e-6, `SpinLive at ${s.f} tf off by ${m} m, ${dv} m/s`);
+    // spinPath against _spin_path itself: {R, Rd, phi, w, ar}.
+    const p = M.spinPath(L, s.tau, EARTH_MU);
+    assert.ok(Math.abs(p.R - s.path[0]) < 1e-6 && Math.abs(p.Rd - s.path[1]) < 1e-9, `R, Rd at ${s.f}`);
+    assert.ok(Math.abs(p.phi - s.path[2]) < 1e-12 && Math.abs(p.w - s.path[3]) < 1e-15 && p.ar === s.path[4], `phi, w, ar at ${s.f}: ${p.phi} ${p.w} ${p.ar}`);
+  }
+  console.log(`# SpinLive: worst ${worst[0].toExponential(2)} m, ${worst[1].toExponential(2)} m/s over ${b.samples.length} samples`);
+  assert.ok(Math.abs(M.burnDuration(L) - b.tf) < 1e-6, 'duration = t_end - t_start');
+  // Ignition is the ship's own state: relative to Earth it moves at the ship's own orbital speed (no jump, which the
+  // constant-rate turn had: 6.32 -> 9.00 km/s), and arrival is on the 250 km circle at its circular speed (7.755 km/s).
+  const rel = (s, st) => Math.hypot(st.vel.x - s.bvel[0], st.vel.y - s.bvel[1]) / 2;
+  const s0 = b.samples.find((s) => s.tau === 0), s1 = b.samples.find((s) => s.f === 1);
+  const v0 = M.burnState(L, s0.t, at), v1 = M.burnState(L, s1.t, at);
+  assert.ok(Math.abs(rel(s1, v1) - Math.sqrt(398600441800000 / L.stop_m)) < 1e-6, `arrives at circular speed: ${rel(s1, v1)}`);
+  // The old constant-rate turn (no μ) is what the server no longer flies: kilometres off mid-leg and at arrival.
+  const noMu = (id, t) => { const r = at(id, t); return r && { pos: r.pos, vel: r.vel }; };
+  const o1 = M.burnState(L, s1.t, noMu);
+  assert.ok(Math.abs(rel(s1, o1) - rel(s1, v1)) > 1000, 'the old path snaps the speed at arrival');
+  assert.ok(Math.abs(rel(s0, M.burnState(L, s0.t, noMu)) - rel(s0, v0)) > 1000, 'the old path jumps the speed at ignition');
 });
 
 test('burn: a co-orbital rendezvous (polar) flies round the shared body exactly as $space:_burn_state does', () => {
@@ -405,7 +445,26 @@ test('nav panel: a spiral departure reads "Route spiral out from Earth" in the p
   assert.match(n.el.textContent, /spiral out from Earth/);
   host.gmcp('s1', 'Ship.Nav', { ...NAV, orbit: { course: 'BURNING' }, plan: 0, under_way: { target: { id: '4855', name: 'Gateway' }, maneuver: 'COURSE to Gateway', phase: 'accel', label: 'Accelerating under thrust', frac: 0.5, eta: 9000, g: 0.07, pass: 0, route: 'Earth', replan: '', warnings: [], burn: BURNS.Luna.leg, leg: 2, t_final: 1797103772.5 } });
   assert.match(n.el.textContent, /via Earth/); assert.doesNotMatch(n.el.textContent, /spiral out/);
+  // A server that sends under_way.route_kind: leg 2 of a spiral route reads "spiral out from Earth (clear)".
+  host.gmcp('s1', 'Ship.Nav', { ...NAV, orbit: { course: 'BURNING' }, plan: 0, under_way: { target: { id: '4855', name: 'Gateway' }, maneuver: 'COURSE to Gateway', phase: 'accel', label: 'Accelerating under thrust', frac: 0.5, eta: 9000, g: 0.07, pass: 0, route: 'Earth', route_kind: 'spiral', replan: '', warnings: [], burn: BURNS.Luna.leg, leg: 2, t_final: 1797103772.5 } });
+  assert.match(n.el.textContent, /spiral out from Earth \(clear\)/); assert.doesNotMatch(n.el.textContent, /via Earth/);
+  // A limb route's leg 2 with the key is still "via Earth".
+  host.gmcp('s1', 'Ship.Nav', { ...NAV, orbit: { course: 'BURNING' }, plan: 0, under_way: { target: { id: '4855', name: 'Gateway' }, maneuver: 'COURSE to Gateway', phase: 'accel', label: 'Accelerating under thrust', frac: 0.5, eta: 9000, g: 0.07, pass: 0, route: 'Earth', route_kind: 'limb', replan: '', warnings: [], burn: BURNS.Luna.leg, leg: 2, t_final: 1797103772.5 } });
+  assert.match(n.el.textContent, /via Earth/); assert.doesNotMatch(n.el.textContent, /spiral out/);
   assert.equal(host.errors.length, 0);
+});
+
+test('nav: under_way.route_kind is optional (older servers), parsed only from the known values', () => {
+  const uw = (x) => M.navOf({ ...NAV, plan: 0, under_way: { target: { id: '4855', name: 'Gateway' }, burn: BURNS.Luna.leg, leg: 2, route: 'Earth', ...x } }).under_way;
+  assert.equal(uw({}).route_kind, ''); assert.equal(M.routeKind(uw({})), 'limb');
+  assert.equal(M.routeKind(uw({ route: '' })), 'direct');
+  for (const k of ['spiral', 'limb', 'polar', 'spin', 'direct']) assert.equal(M.routeKind(uw({ route_kind: k })), k);
+  assert.equal(uw({ route_kind: 'warp' }).route_kind, ''); assert.equal(uw({ route_kind: 3 }).route_kind, '');
+  assert.equal(M.routeText('Earth', null, 'spiral', 2), 'spiral out from Earth (clear)');
+  assert.equal(M.routeText('Earth', null, 'spiral', 1), 'spiral out from Earth');
+  assert.equal(M.routeText('Earth', M.legOf(BURNS.SpiralLive.leg)), 'spiral out from Earth');
+  assert.equal(M.routeText('Earth', null, 'limb', 2), 'via Earth');
+  assert.equal(M.routeText('Earth', null, '', 2), 'via Earth');
 });
 
 test('burn: Ship.Nav carries plan.legs and under_way.burn; a burning ship in traffic flies its leg', () => {

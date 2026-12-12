@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.3
+
+- **Orbit changes match the game again.** Torchship now turns an orbit change (`nav orbit`, `nav orbit high/low`, `nav <body>` round the body you already orbit) at the circular rate of the height reached, starting from the ship's own rate, so the speed no longer jumps at ignition or snaps at arrival. The map draws and flies these burns with the same formula (`spinPath`, ported from `$space:_spin_path`), to well under a metre on a live leg. When the map cannot give the body's μ it falls back to the old constant-rate turn.
+- **Route row after a spiral.** On leg 2 of a spiral departure the Navigation panel's Route row reads `spiral out from Earth (clear)` instead of `via Earth`, from the new `under_way.route_kind`.
+- Server contract, additive: `Ship.Nav` `under_way.route_kind` (`spiral`, `limb`, `polar`, `spin` or `direct`). A server without it reads as before.
+
 ## 0.2.2
 
 - **Rendezvous in orbit follow the orbit.** Torchship now flies a rendezvous with a ship or station that orbits the same body as you round that body: the ship keeps circling while it climbs or drops to the target's orbit and catches it up, instead of cutting straight across (which ran through the planet or took days). The map draws and flies these burns the same way, so the course winds round the planet, several times on a slow burn, and ends on the target. It matches `$space:_burn_state` to well under a metre on live legs. A burning ship on such a leg is shown in that body's frame. Other burns are unchanged.

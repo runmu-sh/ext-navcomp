@@ -32,7 +32,17 @@ export interface NavPlan {
 }
 export interface NavUnderWay { target: { id: string; name: string }; maneuver: string; phase: string; label: string; frac: number; eta: number; g: number; pass: boolean; route: string; replan: string; warnings: string[]; aim: Vec | null;
   /** The leg being flown; leg 1 or 2 of a limb route (0: no route) and the whole trip's arrival (real s). */
-  burn: BurnLeg | null; leg: number; t_final: number | null }
+  burn: BurnLeg | null; leg: number; t_final: number | null;
+  /**
+   * What kind of route is flown (Ship.Nav `under_way.route_kind`, Torchship 2026-12-12): on a two-leg route 'spiral' or
+   * 'limb', the same on both legs; otherwise 'polar', 'spin' or 'direct'. '' from an older server without the key (or
+   * an unknown value): use routeKind() for the fallback.
+   */
+  route_kind: RouteKind | '' }
+export type RouteKind = 'spiral' | 'limb' | 'polar' | 'spin' | 'direct';
+const ROUTE_KINDS: readonly string[] = ['spiral', 'limb', 'polar', 'spin', 'direct'];
+/** The route kind under way: the server's `route_kind`, else (an older server) 'limb' on a route and 'direct' without one. */
+export const routeKind = (uw: NavUnderWay): RouteKind => uw.route_kind || (uw.route ? 'limb' : 'direct');
 export interface Nav {
   active: true; console: string; ship: { id: string; name: string; squawk: string }; scrambled: string[];
   pos: Vec | null; vel: Vec | null;
@@ -155,7 +165,7 @@ export function planOf(v: unknown): NavPlan | null {
 function underWayOf(v: unknown): NavUnderWay | null {
   if (!isObj(v)) return null;
   const t = isObj(v.target) ? v.target : {};
-  return { target: { id: str(t.id), name: str(t.name) }, maneuver: str(v.maneuver), phase: str(v.phase), label: str(v.label), frac: Math.min(1, Math.max(0, num(v.frac))), eta: num(v.eta), g: num(v.g), pass: bool(v.pass), route: str(v.route), replan: str(v.replan), warnings: strs(v.warnings), aim: vec(v.aim), burn: legOf(v.burn), leg: num(v.leg), t_final: typeof v.t_final === 'number' && v.t_final > 0 ? v.t_final : null };
+  return { target: { id: str(t.id), name: str(t.name) }, maneuver: str(v.maneuver), phase: str(v.phase), label: str(v.label), frac: Math.min(1, Math.max(0, num(v.frac))), eta: num(v.eta), g: num(v.g), pass: bool(v.pass), route: str(v.route), replan: str(v.replan), warnings: strs(v.warnings), aim: vec(v.aim), burn: legOf(v.burn), leg: num(v.leg), t_final: typeof v.t_final === 'number' && v.t_final > 0 ? v.t_final : null, route_kind: ROUTE_KINDS.includes(str(v.route_kind)) ? (str(v.route_kind) as RouteKind) : '' };
 }
 
 /** `Ship.Nav` → the console; null for `{active: false}` or anything that is not one. */
@@ -230,7 +240,7 @@ export function vesselState(cat: Catalog | null, v: Vessel, t: number, sentAt: n
 
 /**
  * Where a burn's target is at any time: a body or station from the catalog, a ship from the traffic. Velocity in m
- * per real s (bodies by a 2 s central difference). null for what the map cannot see: the leg then carries on its
+ * per real s (bodies by a 2 s central difference; a body also gives `mu`, m³ per real s²). null for what the map cannot see: the leg then carries on its
  * ignition snapshot, exactly as the game does for a target that has left space.
  */
 export function targetAt(cat: Catalog, traffic: Traffic | null, sentAt: number, depth = 1): TargetAt {
@@ -238,7 +248,9 @@ export function targetAt(cat: Catalog, traffic: Traffic | null, sentAt: number, 
     const thing = cat.bodies.get(id) ?? cat.stations.get(id);
     if (thing) {
       const a = posOf(cat, thing, t - 1), b = posOf(cat, thing, t + 1), p = posOf(cat, thing, t);
-      return { pos: p, vel: { x: ((b.x - a.x) / 2) * AU_M, y: ((b.y - a.y) / 2) * AU_M } };
+      const st = { pos: p, vel: { x: ((b.x - a.x) / 2) * AU_M, y: ((b.y - a.y) / 2) * AU_M } };
+      // A body's μ on the real clock (μ·rate², as $space:_spin_path takes it): an orbit-change leg turns by it.
+      return thing.kind === 'body' && thing.mu > 0 ? { ...st, mu: thing.mu * cat.rate * cat.rate } : st;
     }
     const v = traffic?.vessels.find((x) => x.id === id);
     return v ? vesselState(cat, v, t, sentAt, traffic, depth) : null;

@@ -12,7 +12,7 @@
 import { h } from '@muclient/sdk';
 import { COPY } from './copy';
 import type { BurnLeg } from './burn';
-import { tagOf, type Catalog, type Nav, type NavContact } from './model';
+import { tagOf, type Catalog, type Nav, type NavContact, type RouteKind } from './model';
 import { AU_KM, fmtDist, fmtDur, fmtG, fmtKms } from './orbit';
 
 export interface NavDeps {
@@ -25,11 +25,14 @@ export interface NavDeps {
 
 /**
  * The Route row, as the console words it: `spiral out from Earth` when the leg (the plan's first, or the one under way)
- * is a spiral departure, `via <body>` for a limb route. Ship.Nav's `route` is only the body's name, so on leg 2 of a
- * spiral route (the leg flown after the hand-off carries no `spiral`) it reads `via Earth`. Exported for tests.
+ * is a spiral departure, `via <body>` for a limb route. Ship.Nav's `route` is only the body's name and leg 2 of a
+ * spiral route (flown after the hand-off) carries no `spiral`, so under way it also takes the route's kind and leg
+ * number (`under_way.route_kind`, `under_way.leg`): leg 2 of a 'spiral' route reads `spiral out from Earth (clear)`.
+ * Without route_kind (an older server) that leg reads `via Earth`, as before. Exported for tests.
  */
-export function routeText(route: string, leg: BurnLeg | null): string {
-  return leg?.spiral ? COPY.spiralOut(route) : COPY.via(route);
+export function routeText(route: string, leg: BurnLeg | null, kind: RouteKind | '' = '', legNo = 0): string {
+  if (kind === 'spiral' && legNo === 2) return COPY.spiralClear(route);
+  return leg?.spiral || (kind === 'spiral' && legNo === 1) ? COPY.spiralOut(route) : COPY.via(route);
 }
 
 /** One target row of the picker. */
@@ -156,7 +159,7 @@ export class NavView {
         [COPY.progress, progress],
         [uw.pass ? COPY.passIn : COPY.eta, fmtDur(uw.eta)],
         [COPY.hBurn, fmtG(uw.g)],
-        ...(uw.route ? [[COPY.route, routeText(uw.route, uw.burn)] as [string, string]] : []),
+        ...(uw.route ? [[COPY.route, routeText(uw.route, uw.burn, uw.route_kind, uw.leg)] as [string, string]] : []),
         ...(uw.replan ? [[COPY.replan, uw.replan] as [string, string]] : []),
       ]));
       out.push(...this.lines(uw.warnings, 'nv-warning'));

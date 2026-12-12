@@ -18,9 +18,9 @@ import { MapView, type Palette } from './map';
 import { NavView } from './nav';
 
 export { COPY } from './copy';
-export { catalogOf, elementsOf, navOf, trafficOf, posOf, vesselPos, vesselState, targetAt, legOf, chainOf, frameExtent, frameOfVessel, tagOf, planOf } from './model';
+export { catalogOf, elementsOf, navOf, trafficOf, posOf, vesselPos, vesselState, targetAt, legOf, chainOf, frameExtent, frameOfVessel, tagOf, planOf, routeKind } from './model';
 export * from './burn';
-export type { Catalog, Nav, Traffic, Body, Station, Site, Vessel, NavPlan, NavContact } from './model';
+export type { Catalog, Nav, Traffic, Body, Station, Site, Vessel, NavPlan, NavContact, NavUnderWay, RouteKind } from './model';
 export { projector, navName, courseOf, spiralSamples, SPIRAL_PER_TURN, SPIRAL_MAX } from './map';
 export { targetRows, clampG, routeText } from './nav';
 export * from './orbit';

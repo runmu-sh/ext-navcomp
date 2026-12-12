@@ -86,6 +86,8 @@ var COPY = {
   route: "Route",
   via: (body) => `via ${body}`,
   spiralOut: (body) => `spiral out from ${body}`,
+  /** Leg 2 of a spiral route: the climb is done and the ship has handed off clear of the body's pull. */
+  spiralClear: (body) => `spiral out from ${body} (clear)`,
   phase: "Phase",
   progress: "Progress",
   replan: "Replan",
@@ -276,15 +278,75 @@ function burnState(L, t, target, body = target) {
   const p = burnProfile(L, tau);
   const pl = L.polar, B = pl && pl.body ? body?.(pl.body, t) : null;
   if (pl && B) return polarState(pl, tau, p, B);
-  const { R: R2, Y } = p;
-  const Rd = p.Rd - L.spin * Y, Yd = p.Yd + L.spin * R2;
+  let { R: R2, Rd: rd } = p, u, om;
+  const Y = p.Y;
+  const mu = L.spin && L.tbody ? body?.(L.tbody, t)?.mu : void 0;
+  if (L.spin && mu && mu > 0) {
+    const sp = spinPath(L, tau, mu);
+    R2 = sp.R;
+    rd = sp.Rd;
+    om = sp.w;
+    const u0 = burnAxis({ ...L, spin: 0 }), c = Math.cos(sp.phi), s = Math.sin(sp.phi);
+    u = { x: c * u0.x - s * u0.y, y: s * u0.x + c * u0.y };
+  } else {
+    u = burnAxis(L, tau);
+    om = L.spin;
+  }
+  const Rd = rd - om * Y, Yd = p.Yd + om * R2;
   const tg = !L.inertial && L.tbody && target?.(L.tbody, t) || carried(L, t);
-  const u = burnAxis(L, tau);
   const k = R2 / AU_M, j = Y / AU_M;
   return {
     pos: { x: tg.pos.x + L.toff.x + u.x * k - u.y * j, y: tg.pos.y + L.toff.y + u.y * k + u.x * j },
     vel: { x: tg.vel.x + Rd * u.x - Yd * u.y, y: tg.vel.y + Rd * u.y + Yd * u.x }
   };
+}
+function spinPath(L, tau, mu) {
+  const sp = L.spin, dir = sp < 0 ? -1 : 1;
+  const R0 = L.init_dist, stp = L.stop_m;
+  let dist = R0 - stp;
+  const sg = dist < 0 ? -1 : 1;
+  dist = Math.abs(dist);
+  const v02 = L.v0, t1 = L.t1, dc = L.coast, aa = Math.abs(L.a);
+  const vp = v02 + aa * t1;
+  const tf = t1 + dc + (aa > 0 ? vp / aa : 0);
+  const tb = tf - t1 - dc;
+  const n1 = stp > 0 ? Math.sqrt(mu / (stp * stp * stp)) : 0;
+  const w0 = 2 * sp - dir * n1;
+  const res = w0 - dir * Math.sqrt(mu / (R0 * R0 * R0));
+  const { R: R2, Rd } = burnProfile(L, tau);
+  const tc = Math.min(Math.max(tau, 0), Math.max(tf, 0));
+  const ph = [
+    [t1, R0, -sg * v02, -sg * aa / 2],
+    [dc, R0 - sg * (v02 * t1 + aa * t1 * t1 / 2), -sg * vp, 0],
+    [tb, stp + sg * aa * tb * tb / 2, -sg * aa * tb, sg * aa / 2]
+  ];
+  const acc = [-sg * aa, 0, sg * aa];
+  let tot = 0, t0 = 0, ar = 0;
+  for (let p = 0; p < 3; p++) {
+    const [ln, cc, bb, qa] = ph[p];
+    const x = Math.min(tc - t0, ln);
+    if (x > 0) {
+      const disc = 4 * qa * cc - bb * bb;
+      if (qa === 0 && bb === 0) tot += x / Math.sqrt(cc * cc * cc);
+      else if (Math.abs(disc) > 1e-9 * (bb * bb + Math.abs(4 * qa * cc)))
+        tot += 2 * (2 * qa * x + bb) / (disc * Math.sqrt(cc + bb * x + qa * x * x)) - 2 * bb / (disc * Math.sqrt(cc));
+      else {
+        const hs = x / 16;
+        let sm = 0;
+        for (let i = 0; i <= 16; i++) {
+          const q = cc + bb * hs * i + qa * (hs * i) ** 2;
+          sm += (i === 0 || i === 16 ? 1 : i % 2 ? 4 : 2) * q ** -1.5;
+        }
+        tot += sm * hs / 3;
+      }
+    }
+    if (tau >= t0 && tau < t0 + ln) ar = acc[p];
+    t0 += ln;
+  }
+  const xs = tf > 0 ? tc / tf : 1;
+  const phi = dir * Math.sqrt(mu) * tot + res * tf * (xs - xs * xs * xs + xs * xs * xs * xs / 2) + (tau > tf ? dir * n1 * (tau - tf) : 0);
+  const w = tau < tf ? dir * Math.sqrt(mu / (R2 * R2 * R2)) + res * (1 - 3 * xs * xs + 2 * xs * xs * xs) : dir * n1;
+  return { R: R2, Rd, phi, w, ar };
 }
 function polarState(pl, tau, p, B) {
   const { R: R2, Rd, Y, Yd } = p;
@@ -374,6 +436,8 @@ function sampleLeg(L, from, n, target) {
 }
 
 // src/model.ts
+var ROUTE_KINDS = ["spiral", "limb", "polar", "spin", "direct"];
+var routeKind = (uw) => uw.route_kind || (uw.route ? "limb" : "direct");
 var isObj = (v) => !!v && typeof v === "object" && !Array.isArray(v);
 var str = (v) => typeof v === "string" ? v : typeof v === "number" ? String(v) : "";
 var ref = (v) => {
@@ -505,7 +569,7 @@ function planOf(v) {
 function underWayOf(v) {
   if (!isObj(v)) return null;
   const t = isObj(v.target) ? v.target : {};
-  return { target: { id: str(t.id), name: str(t.name) }, maneuver: str(v.maneuver), phase: str(v.phase), label: str(v.label), frac: Math.min(1, Math.max(0, num(v.frac))), eta: num(v.eta), g: num(v.g), pass: bool(v.pass), route: str(v.route), replan: str(v.replan), warnings: strs(v.warnings), aim: vec(v.aim), burn: legOf(v.burn), leg: num(v.leg), t_final: typeof v.t_final === "number" && v.t_final > 0 ? v.t_final : null };
+  return { target: { id: str(t.id), name: str(t.name) }, maneuver: str(v.maneuver), phase: str(v.phase), label: str(v.label), frac: Math.min(1, Math.max(0, num(v.frac))), eta: num(v.eta), g: num(v.g), pass: bool(v.pass), route: str(v.route), replan: str(v.replan), warnings: strs(v.warnings), aim: vec(v.aim), burn: legOf(v.burn), leg: num(v.leg), t_final: typeof v.t_final === "number" && v.t_final > 0 ? v.t_final : null, route_kind: ROUTE_KINDS.includes(str(v.route_kind)) ? str(v.route_kind) : "" };
 }
 function navOf(d) {
   if (!isObj(d) || !bool(d.active)) return null;
@@ -575,7 +639,8 @@ function targetAt(cat, traffic, sentAt, depth = 1) {
     const thing = cat.bodies.get(id) ?? cat.stations.get(id);
     if (thing) {
       const a = posOf(cat, thing, t - 1), b = posOf(cat, thing, t + 1), p = posOf(cat, thing, t);
-      return { pos: p, vel: { x: (b.x - a.x) / 2 * AU_M, y: (b.y - a.y) / 2 * AU_M } };
+      const st = { pos: p, vel: { x: (b.x - a.x) / 2 * AU_M, y: (b.y - a.y) / 2 * AU_M } };
+      return thing.kind === "body" && thing.mu > 0 ? { ...st, mu: thing.mu * cat.rate * cat.rate } : st;
     }
     const v = traffic?.vessels.find((x) => x.id === id);
     return v ? vesselState(cat, v, t, sentAt, traffic, depth) : null;
@@ -1503,8 +1568,9 @@ function navName(t, nav) {
 
 // src/nav.ts
 import { h as h2 } from "@muclient/sdk";
-function routeText(route, leg) {
-  return leg?.spiral ? COPY.spiralOut(route) : COPY.via(route);
+function routeText(route, leg, kind = "", legNo = 0) {
+  if (kind === "spiral" && legNo === 2) return COPY.spiralClear(route);
+  return leg?.spiral || kind === "spiral" && legNo === 1 ? COPY.spiralOut(route) : COPY.via(route);
 }
 function targetRows(nav, cat, filter = "") {
   const seen = /* @__PURE__ */ new Set();
@@ -1632,7 +1698,7 @@ var NavView = class {
         [COPY.progress, progress],
         [uw.pass ? COPY.passIn : COPY.eta, fmtDur(uw.eta)],
         [COPY.hBurn, fmtG(uw.g)],
-        ...uw.route ? [[COPY.route, routeText(uw.route, uw.burn)]] : [],
+        ...uw.route ? [[COPY.route, routeText(uw.route, uw.burn, uw.route_kind, uw.leg)]] : [],
         ...uw.replan ? [[COPY.replan, uw.replan]] : []
       ]));
       out.push(...this.lines(uw.warnings, "nv-warning"));
@@ -2050,9 +2116,11 @@ export {
   polarSweep,
   posOf,
   projector,
+  routeKind,
   routeText,
   sampleLeg,
   solveKepler,
+  spinPath,
   spiralPhase,
   spiralSamples,
   spiralState,

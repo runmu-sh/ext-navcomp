@@ -8,8 +8,11 @@
  *   own lateral speed. Position = target(t) + toff + u·R + w·Y, u = unit launch offset from the aim point at
  *   ignition, w = u turned +90°. Gravity is not part of it. u is fixed (it never swings) except on an orbit-to-orbit
  *   burn round the body the ship already orbits (`nav orbit`, `nav orbit high/low`, `nav <that body>`): there the
- *   game sets `spin` (rad per real s) and u turns by spin·τ, so the ship keeps going round the body while it climbs
- *   or drops instead of freezing its bearing (Torchship 2026-12-11). The turning adds spin × offset to the velocity.
+ *   game sets `spin` (rad per real s) and u turns with the orbit, so the ship keeps going round the body while it
+ *   climbs or drops instead of freezing its bearing (Torchship 2026-12-11). Since 2026-12-12 (round 4, B1,
+ *   #4394:_spin_path) the bearing turns at the circular rate of the radius reached plus a start-rate difference that
+ *   fades out (spinPath below), so ignition starts at the ship's own rate and arrival is on the circle; before, it turned
+ *   at the constant rate `spin`. The turning adds ω × offset to the velocity.
  *
  *   A co-orbital rendezvous (a ship or station on an orbit round the body the ship already orbits) carries `polar`
  *   instead (Torchship 2026-12-11, #4578:_coorbit_leg): the leg is flown in polar coordinates about that body B, not
@@ -39,7 +42,10 @@ export interface BurnLeg {
   pass: boolean; inertial: boolean;
   /** Fixed AU offset of the aim point from the target (a limb waypoint, nav leave). */
   toff: Vec;
-  /** rad per real s the axis u turns (an orbit change round the body already orbited); 0: a fixed axis. */
+  /**
+   * An orbit change round the body already orbited: (ω0 + dir·n1)/2 in rad per real s, ω0 the ship's angular rate at
+   * ignition, n1 the circular rate at stop_m, dir its sign. The axis turns along spinPath; 0: a fixed axis.
+   */
   spin: number;
   /** A co-orbital rendezvous flown round a shared body ($space:_burn_state's polar branch); null: a straight leg. */
   polar: PolarMap | null;
@@ -109,7 +115,10 @@ export function burnDuration(L: BurnLeg): number {
 /** The real time of the flip (the end of the acceleration); a pass has none, nor has a spiral (#4709:_tick: no flip beats). */
 export const burnFlip = (L: BurnLeg): number | null => (L.pass || L.spiral ? null : L.t_start + L.t1);
 
-/** Unit launch offset u of a leg from its aim point τ s after ignition ($space:_burn_axis): fixed, or turned by spin·τ. */
+/**
+ * Unit launch offset u of a leg from its aim point τ s after ignition ($space:_burn_axis): fixed, or turned by spin·τ.
+ * burnState no longer turns a spin leg this way when it knows the body's μ (it turns the τ = 0 axis by spinPath's φ).
+ */
 export function burnAxis(L: BurnLeg, tau = 0): Vec {
   const bx = L.opos.x - L.tpos0.x - L.toff.x, by = L.opos.y - L.tpos0.y - L.toff.y;
   const n = Math.hypot(bx, by);
@@ -120,8 +129,11 @@ export function burnAxis(L: BurnLeg, tau = 0): Vec {
   return { x: c * ux - s * uy, y: s * ux + c * uy };
 }
 
-/** Where the leg's target is at `t`: `target(t)` when the map knows it, else the ignition snapshot carried on. */
-export type TargetAt = (id: string, t: number) => { pos: Vec; vel: Vec } | null;
+/**
+ * Where the leg's target is at `t`: `target(t)` when the map knows it, else the ignition snapshot carried on. A body
+ * also gives `mu`, its μ on the real clock (m³ per real s², μ·rate²: $space:mu × time_rate²), which a spin leg needs.
+ */
+export type TargetAt = (id: string, t: number) => { pos: Vec; vel: Vec; mu?: number } | null;
 const carried = (L: BurnLeg, t: number) => { const k = (t - L.t_start) / AU_M; return { pos: { x: L.tpos0.x + L.tvel0.x * k, y: L.tpos0.y + L.tvel0.y * k }, vel: L.tvel0 }; };
 
 /**
@@ -144,16 +156,80 @@ export function burnState(L: BurnLeg, t: number, target?: TargetAt, body: Target
   const p = burnProfile(L, tau);
   const pl = L.polar, B = pl && pl.body ? body?.(pl.body, t) : null;
   if (pl && B) return polarState(pl, tau, p, B);
-  const { R, Y } = p;
-  // A turning axis: the rotating frame adds spin × (R, Y) to the rates along u and w.
-  const Rd = p.Rd - L.spin * Y, Yd = p.Yd + L.spin * R;
+  let { R, Rd: rd } = p, u: Vec, om: number;
+  const Y = p.Y;
+  // An orbit change: the game turns the ignition axis by φ (spinPath, the circular rate of the radius reached plus the
+  // faded start residual) whenever the leg's body is valid, at any depth and even inertial. It needs the body's μ: a
+  // map that cannot give it falls back to the constant rate spin·τ (the pre-2026-12-12 path).
+  const mu = L.spin && L.tbody ? body?.(L.tbody, t)?.mu : undefined;
+  if (L.spin && mu && mu > 0) {
+    const sp = spinPath(L, tau, mu);
+    R = sp.R; rd = sp.Rd; om = sp.w;
+    const u0 = burnAxis({ ...L, spin: 0 }), c = Math.cos(sp.phi), s = Math.sin(sp.phi);
+    u = { x: c * u0.x - s * u0.y, y: s * u0.x + c * u0.y };
+  } else { u = burnAxis(L, tau); om = L.spin; }
+  // A turning axis: the rotating frame adds ω × (R, Y) to the rates along u and w.
+  const Rd = rd - om * Y, Yd = p.Yd + om * R;
   const tg = (!L.inertial && L.tbody && target?.(L.tbody, t)) || carried(L, t);
-  const u = burnAxis(L, tau);
   const k = R / AU_M, j = Y / AU_M;
   return {
     pos: { x: tg.pos.x + L.toff.x + u.x * k - u.y * j, y: tg.pos.y + L.toff.y + u.y * k + u.x * j },
     vel: { x: tg.vel.x + Rd * u.x - Yd * u.y, y: tg.vel.y + Rd * u.y + Yd * u.x },
   };
+}
+
+/**
+ * $space:_spin_path, line for line: an orbit change round one body τ s after ignition, given μ (m³ per real s², μ·rate²).
+ * R, Rd: the leg's 1D profile (init_dist → stop_m, from v0, ve 0, no pass). The bearing turns at w = dir·√(μ/R³) + res·
+ * (1 − 3x² + 2x³), x = τ/tf, res = ω0 − dir·√(μ/R0³), ω0 = 2·spin − dir·n1, n1 = √(μ/stop_m³); past tf w = dir·n1.
+ * φ = ∫₀^τ w: R is quadratic in each phase, ∫Q^−3/2 = 2(2qa·x + b)/((4qa·c − b²)√Q). ar = R'' (the profile's accel).
+ */
+export function spinPath(L: BurnLeg, tau: number, mu: number): { R: number; Rd: number; phi: number; w: number; ar: number } {
+  const sp = L.spin, dir = sp < 0 ? -1 : 1;
+  const R0 = L.init_dist, stp = L.stop_m;
+  let dist = R0 - stp;
+  const sg = dist < 0 ? -1 : 1;
+  dist = Math.abs(dist);
+  const v0 = L.v0, t1 = L.t1, dc = L.coast, aa = Math.abs(L.a);
+  const vp = v0 + aa * t1;
+  const tf = t1 + dc + (aa > 0 ? vp / aa : 0);
+  const tb = tf - t1 - dc;
+  const n1 = stp > 0 ? Math.sqrt(mu / (stp * stp * stp)) : 0;
+  const w0 = 2 * sp - dir * n1;
+  const res = w0 - dir * Math.sqrt(mu / (R0 * R0 * R0));
+  const { R, Rd } = burnProfile(L, tau);
+  const tc = Math.min(Math.max(tau, 0), Math.max(tf, 0));
+  // phases [length, c, b, qa]: R = c + b·x + qa·x² for x in [0, length]
+  const ph: [number, number, number, number][] = [
+    [t1, R0, -sg * v0, (-sg * aa) / 2],
+    [dc, R0 - sg * (v0 * t1 + (aa * t1 * t1) / 2), -sg * vp, 0],
+    [tb, stp + (sg * aa * tb * tb) / 2, -sg * aa * tb, (sg * aa) / 2],
+  ];
+  const acc = [-sg * aa, 0, sg * aa];
+  let tot = 0, t0 = 0, ar = 0;
+  for (let p = 0; p < 3; p++) {
+    const [ln, cc, bb, qa] = ph[p];
+    const x = Math.min(tc - t0, ln);
+    if (x > 0) {
+      const disc = 4 * qa * cc - bb * bb;
+      if (qa === 0 && bb === 0) tot += x / Math.sqrt(cc * cc * cc);
+      else if (Math.abs(disc) > 1e-9 * (bb * bb + Math.abs(4 * qa * cc)))
+        tot += (2 * (2 * qa * x + bb)) / (disc * Math.sqrt(cc + bb * x + qa * x * x)) - (2 * bb) / (disc * Math.sqrt(cc));
+      else {
+        // degenerate quadratic (never seen in practice): Simpson, 16 panels
+        const hs = x / 16;
+        let sm = 0;
+        for (let i = 0; i <= 16; i++) { const q = cc + bb * hs * i + qa * (hs * i) ** 2; sm += (i === 0 || i === 16 ? 1 : i % 2 ? 4 : 2) * q ** -1.5; }
+        tot += (sm * hs) / 3;
+      }
+    }
+    if (tau >= t0 && tau < t0 + ln) ar = acc[p];
+    t0 += ln;
+  }
+  const xs = tf > 0 ? tc / tf : 1;
+  const phi = dir * Math.sqrt(mu) * tot + res * tf * (xs - xs * xs * xs + (xs * xs * xs * xs) / 2) + (tau > tf ? dir * n1 * (tau - tf) : 0);
+  const w = tau < tf ? dir * Math.sqrt(mu / (R * R * R)) + res * (1 - 3 * xs * xs + 2 * xs * xs * xs) : dir * n1;
+  return { R, Rd, phi, w, ar };
 }
 
 /** The polar branch of $space:_burn_state, line for line: profile p at τ, the shared body's state B at t. */

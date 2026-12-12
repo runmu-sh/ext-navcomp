@@ -87,6 +87,8 @@ export const COPY = {
   route: 'Route',
   via: (body: string) => `via ${body}`,
   spiralOut: (body: string) => `spiral out from ${body}`,
+  /** Leg 2 of a spiral route: the climb is done and the ship has handed off clear of the body's pull. */
+  spiralClear: (body: string) => `spiral out from ${body} (clear)`,
   phase: 'Phase',
   progress: 'Progress',
   replan: 'Replan',
